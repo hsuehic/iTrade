@@ -37,7 +37,7 @@ export class OrderEntity implements Order {
   @Column({ type: 'text', nullable: true })
   clientOrderId?: string | undefined;
 
-  @Column({ length: 20 })
+  @Column({ type: 'character varying', length: 20 })
   symbol!: string;
 
   @Column({ type: 'enum', enum: OrderSide })

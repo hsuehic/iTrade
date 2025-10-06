@@ -47,7 +47,7 @@ export class OrderFillEntity implements OrderFill {
   })
   commission!: Decimal;
 
-  @Column({ length: 10 })
+  @Column({ type: 'character varying', length: 10 })
   commissionAsset!: string;
 
   @Column({ type: 'timestamp' })

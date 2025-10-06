@@ -20,7 +20,7 @@ export class PositionEntity implements Position {
   @PrimaryGeneratedColumn()
   id!: number;
 
-  @Column({ length: 20 })
+  @Column({ type: 'character varying', length: 20 })
   symbol!: string;
 
   @Column({ type: 'text' })
