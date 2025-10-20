@@ -1,7 +1,7 @@
 import { auth } from '@/lib/auth';
 import { headers } from 'next/headers';
 
-export async function post(req: Request) {
+export async function POST(req: Request) {
   const session = await auth.api.getSession({ headers: req.headers });
   if (!session) return Response.json({ error: 'Unauthorized' }, { status: 401 });
 
