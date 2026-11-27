@@ -498,6 +498,14 @@ export interface IDataManager {
   getStrategyNetPosition?(strategyId: number, symbol: string): Promise<Decimal>;
 
   /**
+   * 🆕 Full order history for a strategy+symbol from the database. The venue
+   * endpoints window-cap history (Binance futures ~7 days, spot 24h), so the
+   * DB is the only source that can see a cycle older than the window — used
+   * by restart recovery as a fallback evidence source (Strategy 705).
+   */
+  getStrategyOrders?(strategyId: number, symbol: string): Promise<Order[]>;
+
+  /**
    * 🆕 Returns executed net position + pending buy/sell sizes in a single query.
    */
   getStrategyPositionSummary?(

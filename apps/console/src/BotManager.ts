@@ -1,9 +1,16 @@
-import { TypeOrmDataManager, AccountInfoEntity } from '@itrade/data-manager';
-import { ConsoleLogger } from '@itrade/core';
+import {
+  TypeOrmDataManager,
+  AccountInfoEntity,
+  StrategyEntity,
+} from '@itrade/data-manager';
+import { ConsoleLogger, EventBus, type StrategyAlertEvent } from '@itrade/core';
 import { BotInstance } from './BotInstance';
 
 export class BotManager {
   private bots = new Map<string, BotInstance>();
+  // Process-level STRATEGY_ALERT subscription guard (see start()): BotManager
+  // is a process singleton, but keep the re-start idempotent anyway.
+  private _strategyAlertSubscribed = false;
   private isRunning = false;
   private readonly refreshIntervalMs: number;
   private pgListenRelease: (() => void) | null = null;
@@ -33,6 +40,60 @@ export class BotManager {
 
     // Subscribe to pg_notify pushes from web for immediate wake-up
     await this.setupConfigChangeListener();
+
+    // 🆕 Process-level SINGLE subscription for strategy structural-safety
+    // alerts. Bots are per-user and all share the EventBus singleton, so
+    // per-bot subscriptions would push the same critical alert to the owner
+    // once per bot and stack listeners when bots are rebuilt on account
+    // changes (review round 1). Here the listener exists exactly once per
+    // process (guarded, so a second start() cannot stack it); it resolves the
+    // alert's strategy owner and routes to THAT user's bot only. Owner
+    // unknown / no bot → dropped (the strategy's console.error still lands in
+    // the container log).
+    if (!this._strategyAlertSubscribed) {
+      this._strategyAlertSubscribed = true;
+      EventBus.getInstance().onStrategyAlert((alert) => this.routeStrategyAlert(alert));
+    }
+  }
+
+  /**
+   * Route a strategy alert to the owning user's bot (fire-and-forget — an
+   * alert handler must never break the emitting strategy's analyze() path).
+   */
+  private routeStrategyAlert(alert: StrategyAlertEvent): void {
+    this.resolveAlertOwner(alert.strategyId)
+      .then((userId) => {
+        const bot = userId ? this.bots.get(userId) : undefined;
+        if (!bot) {
+          this.logger.warn(
+            `Strategy alert (kind=${alert.kind}, strategyId=${alert.strategyId ?? '?'}) ` +
+              `has no running bot for owner '${userId ?? 'unknown'}' — log-only.`,
+          );
+          return;
+        }
+        return bot.handleStrategyAlert(alert);
+      })
+      .catch((err) => {
+        this.logger.error(`Failed to route strategy alert: ${err}`);
+      });
+  }
+
+  private async resolveAlertOwner(strategyId?: number): Promise<string | null> {
+    if (!strategyId) return null;
+    try {
+      const repo = this.dataManager.dataSource.getRepository(StrategyEntity);
+      const row = await repo
+        .createQueryBuilder('s')
+        .select('s.userId', 'userId')
+        .where('s.id = :id', { id: strategyId })
+        .getRawOne<{ userId?: string }>();
+      return row?.userId ?? null;
+    } catch (err) {
+      this.logger.warn(
+        `Strategy alert owner lookup failed (strategyId=${strategyId}): ${err}`,
+      );
+      return null;
+    }
   }
 
   public async stop(): Promise<void> {

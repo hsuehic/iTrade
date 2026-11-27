@@ -79,7 +79,73 @@ export class PushNotificationService {
 
     const tokensByPlatform = groupByPlatform(devices);
     for (const [platform, tokens] of tokensByPlatform) {
-      await this.sendAndLog(userId, platform, tokens, notification, data, order, kind);
+      await this.sendAndLog(userId, platform, tokens, notification, data);
+    }
+  }
+
+  /**
+   * 🆕 Deliver a strategy structural-safety alert (UNCOVERED position, manual
+   * intervention required, ...) to the strategy owner's devices. The caller
+   * (BotInstance.handleStrategyAlert) already persisted the alert into
+   * push_notification_logs for visibility; this performs the actual push.
+   */
+  async notifyStrategyAlert(
+    alert: {
+      strategyId?: number;
+      strategyName: string;
+      symbol: string;
+      kind: string;
+      severity: 'critical' | 'warning' | 'info';
+      message: string;
+    },
+    notification: { title?: string; body?: string },
+  ): Promise<void> {
+    if (!isPushEnabled()) {
+      return;
+    }
+
+    // Resolve the owner through the strategy→user cache (same path the
+    // order-based notifications use). NO defaultUserId fallback here: an
+    // unresolvable owner means "don't push", not "push to whoever the service
+    // was constructed with" — BotManager already log-dropped that case before
+    // routing, so a fallback here would re-introduce the wrong-user push the
+    // round-1 review flagged (round 2, item 5 nit).
+    const userId =
+      alert.strategyId !== undefined
+        ? await this.resolveStrategyOwner(alert.strategyId)
+        : null;
+    if (!userId) {
+      return;
+    }
+
+    const devices = await this.getActiveTokens(userId);
+    if (devices.length === 0) {
+      return;
+    }
+
+    const data: Record<string, string> = {
+      event: 'strategy_alert',
+      kind: alert.kind,
+      severity: alert.severity,
+      symbol: alert.symbol,
+      strategyName: alert.strategyName,
+      category: 'security',
+    };
+    if (alert.strategyId !== undefined) data.strategyId = String(alert.strategyId);
+
+    const tokensByPlatform = groupByPlatform(devices);
+    for (const [platform, tokens] of tokensByPlatform) {
+      await this.sendAndLog(
+        userId,
+        platform,
+        tokens,
+        notification,
+        data,
+        // Alerts are security-class, not trading-class: overriding the
+        // service-level default ('trading') keeps the mobile app's security
+        // feed clean (review round 1).
+        'security',
+      );
     }
   }
 
@@ -112,6 +178,39 @@ export class PushNotificationService {
     return this.defaultUserId ?? null;
   }
 
+  /**
+   * 🆕 Resolve the owner of a strategy id (with the same strategy→user cache
+   * the order path uses). Unlike resolveUserId this does NOT fall back to the
+   * service default — an unresolvable owner means "don't push", not "push to
+   * whoever the service was constructed with".
+   */
+  private async resolveStrategyOwner(strategyId: number): Promise<string | null> {
+    const cached = this.strategyUserCache.get(strategyId);
+    if (cached) return cached;
+
+    try {
+      const repo = this.dataManager.dataSource.getRepository(StrategyEntity);
+      const row = await repo
+        .createQueryBuilder('s')
+        .select('s.userId', 'userId')
+        .where('s.id = :id', { id: strategyId })
+        .getRawOne<{ userId?: string }>();
+      if (row?.userId) {
+        this.strategyUserCache.set(strategyId, row.userId);
+        return row.userId;
+      }
+    } catch (err) {
+      // Log the miss: a silent null here means the alert is dropped with no
+      // trace of WHY (round 2, item 5 nit).
+      console.warn(
+        `[PushNotificationService] Strategy alert owner lookup failed (strategyId=${strategyId}):`,
+        err,
+      );
+      return null;
+    }
+    return null;
+  }
+
   private async getActiveTokens(userId: string): Promise<DeviceTokenRow[]> {
     const repo = this.dataManager.dataSource.getRepository(PushDeviceEntity);
     const qb = repo
@@ -141,8 +240,7 @@ export class PushNotificationService {
     tokens: string[],
     notification: { title?: string; body?: string },
     data: Record<string, string>,
-    _order: Order,
-    _kind: OrderNotificationKind,
+    categoryOverride?: PushNotificationLogEntity['category'],
   ): Promise<void> {
     let successCount = 0;
     let failureCount = 0;
@@ -171,7 +269,7 @@ export class PushNotificationService {
           senderUserId: userId,
           platform,
           provider: this.provider,
-          category: this.category,
+          category: categoryOverride ?? this.category,
           targetType: 'user',
           target: { type: 'user', userId, tokenCount: tokens.length },
           notification,

@@ -3304,6 +3304,43 @@ export class TradingEngine extends EventEmitter implements ITradingEngine {
         }
       }
 
+      // 🆕 Fetch the strategy's FULL order history from the database. The venue
+      // "all orders" endpoints window-cap history (Binance futures ~7 days,
+      // spot 24h between startTime/endTime), so a restart cannot see a cycle
+      // older than that window from the venue alone — the DB is the only source
+      // with the complete record (Strategy 705: the whole current cycle's BUY
+      // fills were invisible on restart and the position came back UNCOVERED).
+      if (
+        initialDataConfig?.fetchStrategyOrderHistory &&
+        this._dataManager?.getStrategyOrders
+      ) {
+        const strategyId = strategy.getStrategyId?.();
+        if (strategyId) {
+          this.logger.info(
+            `📋 [INITIAL_DATA] Fetching SQL order history for strategy ${name}`,
+          );
+          try {
+            loadedData.strategyOrderHistory = await this._dataManager.getStrategyOrders(
+              strategyId,
+              strategy.context.symbol,
+            );
+            this.logger.info(
+              `✅ [INITIAL_DATA] Strategy ${name} order history: ${loadedData.strategyOrderHistory.length} orders`,
+            );
+          } catch (err) {
+            // Degrade, don't block: the DB is the LAST evidence source, not
+            // the first — the venue history and the net-position fallback are
+            // still fetched. A DB hiccup must not stop the strategy from
+            // starting (review round 1); it just recovers less (the 705
+            // pre-fix behavior).
+            this.logger.warn(
+              `⚠️ [INITIAL_DATA] Failed to fetch SQL order history for strategy ${name} ` +
+                `(degrading to venue-history-only recovery): ${err}`,
+            );
+          }
+        }
+      }
+
       // Store the loaded data in strategy's context for reference
       context.loadedInitialData = loadedData;
 

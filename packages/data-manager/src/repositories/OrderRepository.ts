@@ -228,6 +228,36 @@ export class OrderRepository {
   }
 
   /**
+   * Returns this strategy's order history for the symbol from the database,
+   * oldest first. The venue's "all orders" endpoints cap the query window
+   * (Binance futures ~7 days, Binance spot 24 hours between startTime and
+   * endTime), so fills older than that are invisible to a restart — the DB
+   * is the only source with the FULL history (Strategy 705: cycle buys from
+   * 16 days before the restart were dropped by the venue window, the position
+   * came back UNCOVERED). Used by Step 4e as a fallback evidence source for
+   * cycle-boundary detection and VWAP rebuild.
+   *
+   * Only terminal-state rows with executed quantity are useful as fill
+   * evidence, but NEW/PARTIALLY_FILLED rows are kept too so openOrders
+   * adoption stays deduplicable by clientOrderId (the strategy merges by id).
+   */
+  async getStrategyOrders(strategyId: number, symbol: string): Promise<OrderEntity[]> {
+    // Cap the result to bound memory/latency against an outlier strategy
+    // (review round 2, item 12). The most recent rows are the relevant
+    // evidence, and current prod sizes are far below this cap (strategy 705:
+    // ~200 rows; the largest is in the low thousands).
+    const raw = await this.repository
+      .createQueryBuilder('order')
+      .where('order.strategyId = :strategyId', { strategyId })
+      .andWhere('order.symbol = :symbol', { symbol })
+      .orderBy('order.timestamp', 'DESC')
+      .addOrderBy('order.internalId', 'DESC')
+      .take(5000)
+      .getMany();
+    return raw.reverse();
+  }
+
+  /**
    * Returns a complete position summary for a strategy in a single SQL query:
    * - netExecutedPosition: net of all BUY/SELL executedQuantity (filled amounts only)
    * - pendingBuySize: remaining unfilled quantity of open BUY orders (quantity - executedQuantity)

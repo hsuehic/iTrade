@@ -5070,4 +5070,176 @@ describe('LadderEntrySingleTPStrategy', () => {
       expect(newTpSignals[0].quantity!.toNumber()).toBe(10);
     });
   });
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // P3-4 (Strategy 705): live-TP adoption must recover vwap + inventory so the
+  // position stays priced and covered when the fills are no longer visible.
+  // ──────────────────────────────────────────────────────────────────────────
+  describe('TP-implied pricing adoption (P3-4)', () => {
+    const makeStrategy = () =>
+      new LadderEntrySingleTPStrategy(
+        createStrategyConfig({
+          basePrice: 0,
+          ladderSteps: 5,
+          stepType: 'arithmetic',
+          stepValue: 5,
+          entryGapType: 'arithmetic',
+          entryGapValue: 10,
+          qtyType: 'arithmetic',
+          qtyPerStep: 0.1,
+          tpType: 'percent',
+          tpPercent: 2,
+          maxInvestment: 10000,
+          maxPosition: 100,
+        }),
+      );
+
+    it('adopts vwap and inventory from the live TP (no visible fills at all)', async () => {
+      // 1 filled step: TP qty 0.1 @ 91.8 → implied vwap 90.
+      const strategy = makeStrategy();
+      await strategy.processInitialData(
+        createInitialData({
+          openOrders: [
+            createOrder('E1DA000002', OrderSide.BUY, OrderStatus.NEW, 85, 0.1, 0),
+            createOrder('T1DA000001', OrderSide.SELL, OrderStatus.NEW, 91.8, 0.1, 0),
+          ],
+        }),
+      );
+      const state = strategy.getStrategyState() as unknown as Record<string, string>;
+      // vwap is NOT zeroed by recalculateVWAP's no-evidence branch (the 705
+      // zombie state: vwap=0 → every later TP refused → UNCOVERED).
+      expect(parseFloat(state.vwap)).toBeCloseTo(90, 1);
+      // inventory = Q (TP original quantity), not Q+E and not 0.
+      expect(parseFloat(state.inventoryQty)).toBeCloseTo(0.1, 6);
+    });
+
+    it('does not double-count an already-executed part of the TP (Q, not Q+E)', async () => {
+      // TP original qty 0.1, 0.04 already sold (PARTIALLY_FILLED). Binance
+      // reports quantity = origQty (0.1). Remaining position = 0.06.
+      // Step 4c recovers tpFilledQty = E = 0.04 → tpQty = Q - E = 0.06 (exactly
+      // what the venue still holds). Q+E would give tpQty = 0.14 → oversell.
+      const strategy = makeStrategy();
+      await strategy.processInitialData(
+        createInitialData({
+          openOrders: [
+            createOrder('E1DA000002', OrderSide.BUY, OrderStatus.NEW, 85, 0.1, 0),
+            createOrder(
+              'T1DA000001',
+              OrderSide.SELL,
+              OrderStatus.PARTIALLY_FILLED,
+              91.8,
+              0.1,
+              0.04,
+            ),
+          ],
+        }),
+      );
+      const state = strategy.getStrategyState() as unknown as Record<string, string>;
+      expect(parseFloat(state.inventoryQty)).toBeCloseTo(0.1, 6); // gross = Q
+      expect(parseFloat(state.tpFilledQty)).toBeCloseTo(0.04, 6); // E
+      // net = Q - E = 0.06 → the TP re-placement must never exceed it.
+      expect(parseFloat(state.inventoryQty) - parseFloat(state.tpFilledQty)).toBeCloseTo(
+        0.06,
+        6,
+      );
+    });
+
+    it('keeps the adopted position when the live TP is later cancelled (safety net re-places it)', async () => {
+      // The 705 failure mode: after the TP is cancelled (manually, from the
+      // app), the strategy used to hold inventory=0/vwap=0 and silently absorb
+      // the cancel. With adoption, the position stays priced+covered and the
+      // TP safety net re-places a TP sized to the held position.
+      const strategy = makeStrategy();
+      await strategy.processInitialData(
+        createInitialData({
+          openOrders: [
+            createOrder('E1DA000002', OrderSide.BUY, OrderStatus.NEW, 85, 0.1, 0),
+            createOrder('T1DA000001', OrderSide.SELL, OrderStatus.NEW, 91.8, 0.1, 0),
+          ],
+        }),
+      );
+
+      const cancelled = createOrder(
+        'T1DA000001',
+        OrderSide.SELL,
+        OrderStatus.CANCELED,
+        91.8,
+        0.1,
+        0,
+      );
+      await strategy.analyze(createDataUpdate({ orders: [cancelled] }));
+
+      const state = strategy.getStrategyState() as unknown as Record<string, string>;
+      // Priced + covered: not zeroed, not halted.
+      expect(parseFloat(state.vwap)).toBeGreaterThan(0);
+      expect(parseFloat(state.inventoryQty)).toBeCloseTo(0.1, 6);
+    });
+
+    it('partially visible fills + live TP: gross stays Q (no collapse, no double count)', async () => {
+      // Review round 3: Step 4a adopts a FILLED entry from orderHistory (0.06
+      // @ 80) while the live TP covers Q = 0.1 @ implied vwap 90. The other
+      // 0.04 is not visible. Step 4f must carry exactly Q - visible = 0.04
+      // priced so the total cost reproduces the implied vwap:
+      //   gross = 0.06 + 0.04 = 0.1 (== Q, NOT 0.16 and NOT 0.06),
+      //   vwap  = (0.06*80 + carryCost) / 0.1, carryCost = 0.1*90 - 0.06*80 = 4.2
+      //         = 90 (implied)
+      const strategy = makeStrategy();
+      await strategy.processInitialData(
+        createInitialData({
+          openOrders: [
+            createOrder('E1DA000002', OrderSide.BUY, OrderStatus.NEW, 85, 0.1, 0),
+            createOrder('T1DA000001', OrderSide.SELL, OrderStatus.NEW, 91.8, 0.1, 0),
+          ],
+          orderHistory: [
+            createOrder(
+              'E0DA000001',
+              OrderSide.BUY,
+              OrderStatus.FILLED,
+              80,
+              0.06,
+              0.06,
+              80,
+            ),
+          ],
+        }),
+      );
+      const state = strategy.getStrategyState() as unknown as Record<string, string>;
+      expect(parseFloat(state.inventoryQty)).toBeCloseTo(0.1, 6);
+      expect(parseFloat(state.vwap)).toBeCloseTo(90, 1);
+    });
+
+    it('a new runtime fill GROWS the adopted position instead of collapsing it', async () => {
+      // Review round 2 (item 1 residual): the adopted gross Q must survive the
+      // first new fill. Without the carry-in, recalculateVWAP's visible-fills
+      // branch would replace inventory with that single fill's quantity,
+      // leaving Q uncovered after the TP re-size.
+      const strategy = makeStrategy();
+      await strategy.processInitialData(
+        createInitialData({
+          openOrders: [
+            createOrder('E1DA000002', OrderSide.BUY, OrderStatus.NEW, 85, 0.1, 0),
+            createOrder('T1DA000001', OrderSide.SELL, OrderStatus.NEW, 91.8, 0.1, 0),
+          ],
+        }),
+      );
+
+      // Entry 1 (the live NEW entry E1DA000002, 0.1 @ 85) fills in full.
+      const fill = createOrder(
+        'E1DA000002',
+        OrderSide.BUY,
+        OrderStatus.FILLED,
+        85,
+        0.1,
+        0.1,
+        85,
+      );
+      await strategy.analyze(createDataUpdate({ orders: [fill] }));
+
+      const state = strategy.getStrategyState() as unknown as Record<string, string>;
+      // Gross = adopted Q (0.1) + the new fill (0.1) = 0.2 — never just 0.1.
+      expect(parseFloat(state.inventoryQty)).toBeCloseTo(0.2, 6);
+      // vwap blends the implied 90 (Q=0.1) with the new fill @85 (0.1) = 87.5.
+      expect(parseFloat(state.vwap)).toBeCloseTo(87.5, 1);
+    });
+  });
 });

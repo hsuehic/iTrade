@@ -71,6 +71,10 @@ export interface InitialDataConfig {
 
   // Strategy-specific data
   fetchStrategyNetPosition?: boolean; // Fetch net position for the specific strategy and symbol
+  // Full order history for the strategy+symbol from the DATABASE — the venue
+  // endpoints window-cap history (Binance futures ~7 days, spot 24h), so this
+  // is the only source that can see an older cycle on restart (Strategy 705).
+  fetchStrategyOrderHistory?: boolean;
 }
 
 export interface InitialDataResult {
@@ -91,6 +95,10 @@ export interface InitialDataResult {
 
   // Strategy-specific data
   strategyNetPosition?: Decimal;
+  // Full order history for the strategy+symbol from the DATABASE (see
+  // InitialDataConfig.fetchStrategyOrderHistory). Window-unlimited, unlike
+  // the venue `orderHistory`.
+  strategyOrderHistory?: Order[];
 
   // Metadata
   symbol: string;

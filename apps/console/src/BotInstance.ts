@@ -6,6 +6,7 @@ import {
   TradingEngine,
   type ExchangeCredentials,
   type Order,
+  type StrategyAlertEvent,
 } from '@itrade/core';
 import { RiskManager } from '@itrade/risk-manager';
 import { PortfolioManager } from '@itrade/portfolio-manager';
@@ -172,6 +173,31 @@ export class BotInstance {
 
     // Initialize Strategy Manager
     await this.strategyManager.start();
+  }
+
+  /**
+   * 🆕 Route a strategy structural-safety alert (UNCOVERED position, manual
+   * intervention required, ...) to THIS bot's owner's devices. Called by
+   * BotManager — the process-level single subscriber on the shared EventBus
+   * singleton routes by owner, so N bots do not push the same alert N times
+   * and the listener lives exactly once per process (review round 1:
+   * per-bot subscription duplicated critical pushes and stacked listeners on
+   * bot rebuilds; a single manager-level subscription with no unsubscribe on
+   * stop() leaks handlers onto the singleton).
+   *
+   * Non-critical alerts stay log-only (the strategy already console.error'd
+   * them): persisting every info/warning would write one DB row per minute
+   * per kind for a halted strategy and dilute the security feed the mobile
+   * app surfaces. Critical alerts are persisted by notifyStrategyAlert itself
+   * (sendAndLog writes the delivery record), so there is exactly ONE row per
+   * delivery attempt, with the real outcome — not two contradictory rows.
+   */
+  public async handleStrategyAlert(alert: StrategyAlertEvent): Promise<void> {
+    if (alert.severity !== 'critical') return;
+
+    const title = `[CRITICAL] Strategy ${alert.strategyId ?? '?'} needs attention`;
+    const notification = { title, body: alert.message };
+    await this.pushNotificationService.notifyStrategyAlert(alert, notification);
   }
 
   public async start(): Promise<void> {
