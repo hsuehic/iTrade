@@ -79,12 +79,16 @@ class BinanceDataService {
             return bVol.compareTo(aVol);
           });
 
-    final limited = items.take(200).toList();
+    // No top-N cap: these endpoints return the full board in one request
+    // (request weight is size-independent), so slicing client-side only
+    // silently DROPS pairs — e.g. WLDUSDC perp (~rank 240 by volume) was
+    // missing from the place-order symbol picker. Sorting keeps popular
+    // pairs on top; consumers render lazily (ListView.builder).
     _cache[key] = _CacheEntry(
-      items: limited,
+      items: items,
       expiresAt: DateTime.now().add(_cacheTtl),
     );
-    return limited;
+    return items;
   }
 
   MarketTicker _parseTicker(Map<String, dynamic> json) {

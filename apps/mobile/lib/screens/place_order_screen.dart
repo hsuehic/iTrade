@@ -243,10 +243,13 @@ class _PlaceOrderScreenState extends State<PlaceOrderScreen> {
     try {
       final instType = productType == 'SWAP' ? 'SWAP' : 'SPOT';
       final tickers = await _okxService.getTickers(instType);
-      final limited = tickers.take(200).toList();
+      // No top-200 cap: the response is already fully downloaded and sorted
+      // by volume — capping here silently drops lower-volume pairs (same bug
+      // class as the Binance WLDUSDC omission). Search + lazy list rendering
+      // handle the full size fine.
       final symbolMap = <String, MarketTicker>{};
       final symbols = <String>[];
-      for (final ticker in limited) {
+      for (final ticker in tickers) {
         final symbol = _formatOkxSymbol(ticker.instId);
         if (symbol.isEmpty) continue;
         symbols.add(symbol);

@@ -121,6 +121,16 @@ class _SymbolPickerSheetState extends State<_SymbolPickerSheet> {
   bool _loading = false;
   String? _error;
 
+  /// Persistent controller for the search field. It MUST live across builds:
+  /// creating it inline in build() (the old `TextEditingController(text:
+  /// _query)`) re-instantiated the editing state on EVERY setState, resetting
+  /// the cursor/composing region — which made typed text appear in REVERSE
+  /// order and made the keyboard backspace a no-op (reported on iOS: the new
+  /// controller starts with selection collapsed at offset 0, so every rebuild
+  /// moved the caret back to the start while the platform keyboard kept its
+  /// own composing state).
+  late final TextEditingController _searchController;
+
   bool get _lazy => widget.loadForMarketType != null;
 
   @override
@@ -129,6 +139,8 @@ class _SymbolPickerSheetState extends State<_SymbolPickerSheet> {
     _items = widget.initialItems;
     _marketType = widget.lazy ? widget.initialMarketType : 'all';
     _query = widget.initialSymbol;
+    _searchController = TextEditingController(text: _query);
+    _searchController.addListener(_onSearchChanged);
     if (_lazy) {
       // Kick off the initial load for the seeded market type.
       _loadForMarketType(_marketType);
@@ -138,6 +150,22 @@ class _SymbolPickerSheetState extends State<_SymbolPickerSheet> {
       _loading = widget.initialLoading;
       _error = widget.initialError;
     }
+  }
+
+  @override
+  void dispose() {
+    _searchController.removeListener(_onSearchChanged);
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  void _onSearchChanged() {
+    // Keep the filter in sync with the persistent controller. Guard against
+    // redundant setState: real user edits and programmatic clears (the X
+    // button below) both land here; only text CHANGES rebuild the list.
+    final text = _searchController.text;
+    if (text == _query) return;
+    setState(() => _query = text);
   }
 
   Future<void> _loadForMarketType(String marketType) async {
@@ -301,8 +329,7 @@ class _SymbolPickerSheetState extends State<_SymbolPickerSheet> {
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
                   child: TextField(
-                    controller: TextEditingController(text: _query),
-                    onChanged: (v) => setState(() => _query = v),
+                    controller: _searchController,
                     style: TextStyle(
                       color: isDark ? Colors.white : Colors.black87,
                       fontSize: 14,
@@ -333,7 +360,11 @@ class _SymbolPickerSheetState extends State<_SymbolPickerSheet> {
                                     : Colors.grey[600],
                                 size: 20,
                               ),
-                              onPressed: () => setState(() => _query = ''),
+                              onPressed: () {
+                                // Clears via the controller so the listener
+                                // updates _query in one place.
+                                _searchController.clear();
+                              },
                             ),
                       filled: true,
                       fillColor: isDark ? Colors.grey[850] : Colors.grey[100],
