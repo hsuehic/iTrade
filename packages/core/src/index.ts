@@ -41,6 +41,7 @@ export type {
   BalanceUpdateEvent,
   PositionUpdateEvent,
   StrategySignalEvent,
+  StrategyAlertEvent,
   RiskEvent,
   EngineEvent,
   ExchangeEvent,

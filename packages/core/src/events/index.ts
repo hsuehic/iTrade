@@ -24,6 +24,11 @@ export const EVENTS = {
   // Strategy Events
   STRATEGY_SIGNAL: 'strategy_signal',
   STRATEGY_ERROR: 'strategy_error',
+  // 🆕 Structural-safety alert from a strategy (UNCOVERED position, manual
+  // intervention required, ...). Emitted by the strategy layer so the console
+  // app can persist it into push_notification_logs and the user actually
+  // sees it — logger-only alerts die with the container (Strategy 705).
+  STRATEGY_ALERT: 'strategy_alert',
 
   // Risk Events
   RISK_LIMIT_EXCEEDED: 'risk_limit_exceeded',
@@ -95,6 +100,19 @@ export interface StrategySignalEvent {
   price?: number;
   confidence?: number;
   reason?: string;
+  timestamp: Date;
+}
+
+// 🆕 Structural-safety alert from a strategy. `severity` lets the console
+// listener decide routing (push vs. log-only); `strategyId`/`symbol` identify
+// the position the alert is about so the notification can be actionable.
+export interface StrategyAlertEvent {
+  strategyId?: number;
+  strategyName: string;
+  symbol: string;
+  kind: string; // stable alert key, e.g. 'net_position_recovery' / 'uncovered'
+  severity: 'critical' | 'warning' | 'info';
+  message: string;
   timestamp: Date;
 }
 
@@ -183,6 +201,10 @@ export class EventBus extends EventEmitter {
 
   public emitStrategySignal(data: StrategySignalEvent): boolean {
     return this.emit(EVENTS.STRATEGY_SIGNAL, data);
+  }
+
+  public emitStrategyAlert(data: StrategyAlertEvent): boolean {
+    return this.emit(EVENTS.STRATEGY_ALERT, data);
   }
 
   public emitStrategyError(strategyName: string, error: Error): boolean {
@@ -295,6 +317,10 @@ export class EventBus extends EventEmitter {
 
   public onStrategySignal(callback: (data: StrategySignalEvent) => void): this {
     return this.on(EVENTS.STRATEGY_SIGNAL, callback);
+  }
+
+  public onStrategyAlert(callback: (data: StrategyAlertEvent) => void): this {
+    return this.on(EVENTS.STRATEGY_ALERT, callback);
   }
 
   public onRiskLimitExceeded(callback: (data: RiskEvent) => void): this {

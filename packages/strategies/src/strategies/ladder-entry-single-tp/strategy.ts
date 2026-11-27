@@ -13,6 +13,7 @@ import {
   InitialDataResult,
   OrderSide,
   PrecisionUtils,
+  EventBus,
 } from '@itrade/core';
 import Decimal from 'decimal.js';
 import { silentLogger } from '../../utils/silent-logger';
@@ -472,6 +473,16 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
    */
   private _recoveredGrossInventory: Decimal | null = null;
   /**
+   * 🆕 Set by Step 1b when the live-TP adoption recovered the position's
+   * pricing (vwap/inventory) from the TP order itself, before any fill
+   * evidence was merged. `recalculateVWAP()`'s no-evidence branch must then
+   * KEEP the recovered values instead of zeroing them — a TP with
+   * executedQuantity=0 provides no order-evidence, so without this flag the
+   * zombie state would be re-created (Strategy 705). Cleared on cycle reset
+   * like the other recovery markers.
+   */
+  private _tpRecoveredPricing = false;
+  /**
    * Quantity/cost of the recovered gross that the visible entry fills do NOT
    * account for (truncated `orderHistory`). `recalculateVWAP()` works from order
    * evidence only, so without this carry-in the first later fill would shrink the
@@ -480,6 +491,21 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
    */
   private _recoveredCarryInQty = new Decimal(0);
   private _recoveredCarryInCost = new Decimal(0);
+  /**
+   * Raw visible fill evidence from the last recalculateVWAP() pass, captured
+   * BEFORE the carry-in is folded in: the part of the position the adopted
+   * order evidence actually covers. Step 4f sizes the TP-adopted carry-in from
+   * exactly these (the carry must not count itself, review round 2).
+   */
+  private _visibleFillGross = new Decimal(0);
+  private _visibleFillCost = new Decimal(0);
+  /**
+   * The vwap implied by the adopted live TP (Step 1b). recalculateVWAP()
+   * overwrites `vwap` from visible fills (branch 1), so Step 4f needs its own
+   * copy to price the carried-in (invisible) part. Cleared with
+   * `_tpRecoveredPricing` at every cycle boundary.
+   */
+  private _tpImpliedVwap = new Decimal(0);
   /**
    * Set when the recovery could not price an incomplete fill set. `recalculateVWAP()`
    * must then NOT price the position from the visible subset (that VWAP is below the
@@ -894,6 +920,8 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
     // The TP-filled path and `cleanup()` clear the same set.
     this._recoveredGrossInventory = null;
     this._pendingGrossRecovery = false;
+    this._tpRecoveredPricing = false;
+    this._tpImpliedVwap = new Decimal(0);
     this._recoveredCarryInQty = new Decimal(0);
     this._recoveredCarryInCost = new Decimal(0);
     this._recoveryPricingLocked = false;
@@ -1010,12 +1038,16 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
    *
    * @param tpOrder - The active TP order from openOrders
    * @param filledStepCount - Number of filled steps (inferred from TP qty)
-   * @returns The back-calculated referencePrice, or null if calculation fails
+   * @returns The back-calculated referencePrice and the VWAP implied by the TP
+   * price, or null if calculation fails. The VWAP is the position's own cost
+   * basis derived from the TP's profit encoding — the only price evidence
+   * available when the fills themselves are no longer visible (window-capped
+   * venue history, Strategy 705).
    */
   private reverseEngineerReferencePrice(
     tpOrder: Order,
     filledStepCount: number,
-  ): Decimal | null {
+  ): { referencePrice: Decimal; vwap: Decimal } | null {
     if (!tpOrder.price || !tpOrder.quantity || tpOrder.quantity.lte(0)) return null;
     if (filledStepCount <= 0) return null;
 
@@ -1103,7 +1135,7 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
       refPrice = entryBase.div(gapFactor);
     }
 
-    return refPrice;
+    return { referencePrice: refPrice, vwap: vwapFromTp };
   }
 
   // ──────────────────────────────────────────────────────────────────────────
@@ -1150,12 +1182,25 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
       totalQty = totalQty.plus(processedQty);
     }
 
+    // Snapshot the raw visible fill evidence BEFORE the carry-in fold below:
+    // the part of the position the adopted orders themselves cover. Step 4f
+    // sizes the TP-adopted carry-in from exactly these (the carry must not
+    // count itself, review round 2).
+    const visibleGrossRaw = totalQty;
+    const visibleCostRaw = totalCost;
+
     // Fold in whatever the recovery could not see in the order history, so the
     // position (and the TP sized from it) stays complete (round 3, C).
     if (this._recoveredCarryInQty.gt(0)) {
       totalQty = totalQty.plus(this._recoveredCarryInQty);
       totalCost = totalCost.plus(this._recoveredCarryInCost);
     }
+
+    // Snapshot the RAW visible evidence (before the carry-in fold above) so
+    // Step 4f can size the TP-adopted carry-in without counting an older
+    // carry-in into the "visible" part (the carry must not carry itself).
+    this._visibleFillGross = visibleGrossRaw;
+    this._visibleFillCost = visibleCostRaw;
 
     // A locked recovery stays locked until the cycle boundary clears it (`resetLadder`
     // / TP-filled / `cleanup`). It deliberately has NO auto-release: the price evidence
@@ -1196,6 +1241,15 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
       //   price and no way out (round 5, B).
       this.inventoryQty = this._recoveredGrossInventory;
       if (this.vwap.lte(0)) this._positionUncovered = true;
+    } else if (this._tpRecoveredPricing && this.vwap.gt(0) && this.inventoryQty.gt(0)) {
+      // 🆕 Step 1b adopted the live TP and recovered vwap/inventory from the
+      // TP order itself. A TP with executedQuantity=0 contributes no order
+      // evidence, so this pass has totalQty=0 — but the position IS priced
+      // and covered by the adopted TP. Zeroing here would drop the recovered
+      // state (zombie state) and, once the TP is later cancelled, leave a
+      // silently uncovered position (Strategy 705). Keep the recovered values;
+      // once real fills ARE visible again, the totalQty>0 branch above takes
+      // over with fresher evidence.
     } else {
       this.vwap = new Decimal(0);
       this.inventoryQty = new Decimal(0);
@@ -1974,7 +2028,11 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
    * therefore also go to `console` so they land in the container log, throttled
    * to one line per minute per alert key (see `_lastVisibleAlertAt`).
    */
-  private logVisibleAlert(kind: string, message: string): void {
+  private logVisibleAlert(
+    kind: string,
+    message: string,
+    severity?: 'critical' | 'warning' | 'info',
+  ): void {
     const now = Date.now();
     const last = this._lastVisibleAlertAt.get(kind) ?? 0;
     // The alert cadence is intentionally its own 60 s, independent of the cancel
@@ -1983,6 +2041,44 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
     if (now - last < 60_000) return;
     this._lastVisibleAlertAt.set(kind, now);
     console.error(`🔴 [LadderEntrySingleTPStrategy] ${message}`);
+    // 🆕 Also emit on the EventBus so the console app can persist the alert
+    // (push_notification_logs) — console.error alone dies with the container,
+    // and a position that halts on restart (UNCOVERED, manual intervention)
+    // must stay visible to the user (Strategy 705: UNCOVERED was reported 3x in
+    // container logs across restarts and none of it reached the user).
+    // Severity: call sites that KNOW the runtime state pass it explicitly; the
+    // inference below is the fallback for state-independent kinds.
+    //   - critical: halt-class (position naked / reset dropped inventory / manual)
+    //   - warning:  evidence-quality or held-placement anomalies
+    //   - info:     routine adoption book-keeping
+    const inferred: 'critical' | 'warning' | 'info' =
+      kind.includes('uncovered') ||
+      kind.includes('manual') ||
+      kind.includes('reset_drops_position')
+        ? 'critical'
+        : kind.includes('partial_evidence') ||
+            kind.includes('mismatch') ||
+            kind.includes('inconsistent') ||
+            kind.includes('placement_blocked')
+          ? 'warning'
+          : 'info';
+    const sev = severity ?? inferred;
+    try {
+      EventBus.getInstance().emitStrategyAlert({
+        strategyId: this.getStrategyId(),
+        strategyName: this.strategyType,
+        symbol: this._symbol,
+        kind,
+        severity: sev,
+        message,
+        timestamp: new Date(),
+      });
+    } catch (err) {
+      // A misbehaving co-listener on the shared bus must never break the
+      // strategy's analyze()/processInitialData() path (review round 1) — the
+      // alert was already console.error'd above.
+      this._logger.warn(`emitStrategyAlert failed (kind=${kind}): ${err}`);
+    }
   }
 
   /**
@@ -2597,6 +2693,8 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
     this._recoveredNetPosTime = 0;
     this._recoveredGrossInventory = null;
     this._pendingGrossRecovery = false;
+    this._tpRecoveredPricing = false;
+    this._tpImpliedVwap = new Decimal(0);
     this._recoveredCarryInQty = new Decimal(0);
     this._recoveredCarryInCost = new Decimal(0);
     this._recoveryPricingLocked = false;
@@ -3539,16 +3637,76 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
           }
         }
         if (filledStepCount > 0) {
-          const recoveredRef = this.reverseEngineerReferencePrice(
-            tpOrder,
-            filledStepCount,
-          );
-          if (recoveredRef && recoveredRef.gt(0)) {
-            this.referencePrice = recoveredRef;
+          const recovered = this.reverseEngineerReferencePrice(tpOrder, filledStepCount);
+          if (recovered && recovered.referencePrice.gt(0)) {
+            this.referencePrice = recovered.referencePrice;
             this.referencePriceWasReversedFromTp = true;
+            // 🆕 The TP price also encodes the position's cost basis (VWAP) —
+            // the only price evidence left when the fills themselves are no
+            // longer visible (window-capped venue history).
+            //
+            // GROSS-accounting derivation (review round 1, Q2): the venue's
+            // `quantity` is the ORIGINAL quantity the TP was placed with
+            // (Binance `origQty` — see transformBinanceOrder), and Step 4c
+            // below recovers `tpFilledQty` from the SELL orders in
+            // this.orders, INCLUDING this TP's own executedQuantity E. The
+            // bookkeeping invariant `tpQty = inventoryQty - tpFilledQty` must
+            // reproduce the venue's remaining amount Q - E:
+            //   inventoryQty = Q  →  tpQty = Q - E  ✓  (net = Q - E ✓)
+            // Adding E here would double-count the already-sold part and
+            // OVERSELL by E on the next TP replacement (a naked short on
+            // futures). The part sold by PREVIOUS (cancelled) TP orders is
+            // invisible to Step 4c in this path, so gross is understated by
+            // it — but that error cancels out of every formula that touches
+            // money (net, tpQty), and the Step 4e DB-merge path is the one
+            // that recovers the full gross from fill evidence.
+            //
+            // Without this block, a TP with executedQuantity=0 leaves
+            // recalculateVWAP()'s no-evidence branch zeroing the state that
+            // was just recovered here, and the cycle degrades into the zombie
+            // state where inventory=0 silently absorbs a TP cancel
+            // (Strategy 705: live TP adopted, vwap dropped, UNCOVERED later).
+            this.vwap = recovered.vwap;
+            this._tpImpliedVwap = recovered.vwap;
+            this.inventoryQty = tpOrder.quantity;
+            this._tpRecoveredPricing = true;
+            // The TP quantity is also the gross-position FLOOR: a later
+            // recalculateVWAP() with only PARTIAL fill evidence (new fills
+            // visible, old fills window-capped) computes
+            // inventoryQty = max(totalQty, _recoveredGrossInventory), so the
+            // position can never shrink below what the resting TP covers.
+            // Without the floor, one new fill would collapse inventory to
+            // that fill's qty, the TP re-size would follow it down, and the
+            // remainder would be silently uncovered (review round 2, item 1
+            // residual). Cleared with _tpRecoveredPricing at cycle boundaries.
+            this._recoveredGrossInventory = tpOrder.quantity;
             this._logger.info(
-              `[processInitialData] Reverse-engineered referencePrice from TP: ${recoveredRef.toString()} ` +
+              `[processInitialData] Reverse-engineered referencePrice from TP: ${recovered.referencePrice.toString()} ` +
                 `(TP price=${tpOrder.price?.toString()}, qty=${tpOrder.quantity.toString()}, filledSteps=${filledStepCount})`,
+            );
+            this._logger.info(
+              `[processInitialData] Adopted TP-implied pricing: vwap=${this.vwap.toString()}, ` +
+                `inventoryQty(TP-covered)=${this.inventoryQty.toString()}`,
+            );
+            // Review round 2, item 10: the TP price is an INDIRECT encoding of
+            // the cost basis. If computeTpPrice() floored this TP at the market
+            // ask when it was placed (ask0 above the vwap-derived target), the
+            // resting price IS the ask, and the reverse-engineered vwap errs
+            // HIGH — the re-placed TP then sits further out than the true
+            // target (unfavorable, but never oversell: inventory comes from
+            // the venue's own remaining quantity). No internal signal can
+            // distinguish that case (referencePrice is derived from the same
+            // price), so surface the approximation instead of hiding it.
+            // Venue/DB fill evidence overrides this vwap whenever it is
+            // available (recalculateVWAP branch 1).
+            this.logVisibleAlert(
+              'tp_recovered_pricing',
+              `TP-implied pricing adopted (APPROXIMATE): vwap=${this.vwap.toString()}, ` +
+                `inventoryQty=${this.inventoryQty.toString()} recovered from resting TP ` +
+                `${tpOrder.clientOrderId} @ ${tpOrder.price?.toString()}. ` +
+                `If this TP was floored at the market ask when placed, the recovered vwap errs high; ` +
+                `fill evidence (venue/DB) overrides it when available.`,
+              'warning',
             );
           }
         }
@@ -4316,7 +4474,29 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
       initialData.strategyNetPosition.gt(0)
     ) {
       const netPos = initialData.strategyNetPosition;
-      const history = initialData.orderHistory ?? [];
+      // Evidence source for cycle-boundary detection and fill adoption.
+      // The venue history (`orderHistory`) is window-capped (Binance futures
+      // ~7 days, spot 24h), so merge in the DB history (window-unlimited) and
+      // dedupe by clientOrderId. The venue copy is spread LAST so it wins for
+      // orders visible in both (fresher status/executedQuantity); the DB copy
+      // fills in everything the window dropped (Strategy 705: the whole
+      // current cycle's BUY fills sat 16 days back and were invisible to the
+      // venue-only path).
+      const historyMap = new Map<string, Order>();
+      for (const order of [
+        ...(initialData.strategyOrderHistory ?? []),
+        ...(initialData.orderHistory ?? []),
+      ]) {
+        if (order.clientOrderId) historyMap.set(order.clientOrderId, order);
+      }
+      const history = [...historyMap.values()];
+      // Rows WITHOUT a clientOrderId (legacy/imported) are dropped by the map
+      // above and are inert downstream: every consumer below (the cycle-
+      // boundary TP scan, currentCycleFills, the sold-recovery) requires
+      // `isStrategyOrderId()` — the strategy-scoped E/T clientOrderId
+      // patterns — which cannot match without a clientOrderId at all.
+      // Engine-generated orders always carry one, so a null-clientOrderId row
+      // can never be this strategy's own fill evidence (review round 1, Q1).
 
       // Cycle boundary: entries created AFTER the last FILLED TP belong to the
       // current, still-incomplete cycle. Without this filter, fills from
@@ -4604,6 +4784,10 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
               `VWAP unknown; ladder anchor=${anchorSource}). ` +
               `ENTRIES HALTED: this halt is not self-healing (entries are stopped, so no further fill can ` +
               `supply a price) — MANUAL INTERVENTION IS REQUIRED.`,
+        // The vwap=0 variant is THE halt alert (Strategy 705): it must reach the
+        // user's device, not just the log. The vwap>0 variant is routine
+        // recovery book-keeping — info keeps it out of device push.
+        this.vwap.gt(0) ? 'info' : 'critical',
       );
     }
 
@@ -4764,6 +4948,78 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
               `Next entry: step ${inferredFilledSteps} (qty=${inferredFilledSteps < this.steps.length ? this.steps[inferredFilledSteps].quantity.toString() : 'N/A'}).`,
           );
         }
+      }
+    }
+
+    // Step 4f (P3-4): reconcile the TP-adopted position with the fill
+    // evidence adopted below (Step 4a/4e). Step 1b set
+    // inventoryQty = Q (the TP's original quantity) from the venue's own
+    // remaining cover; the fill adoption paths may have put SOME or ALL of
+    // those same fills into this.orders/processedQuantityMap as visible
+    // evidence. The two describe the SAME cycle, so the floor alone
+    // (max(totalQty, Q)) is not enough —
+    //   - partial evidence: totalQty < Q, gross would collapse to the
+    //     visible subset, and the TP re-size would under-cover the position;
+    //   - full evidence: totalQty == Q, but the carry-in must be ZERO or the
+    //     next recalculation would double-count it.
+    // Carry in exactly the part the fill evidence does not cover, priced at
+    // the TP-implied vwap (the same mechanism Step 4e uses for a window-capped
+    // DB history, review round 3 C / round 4 N2). Then the effective gross
+    // stays Q until a NEW runtime fill grows it beyond Q.
+    if (
+      this._tpRecoveredPricing &&
+      this._recoveredGrossInventory &&
+      this._recoveredGrossInventory.gt(0) &&
+      // Never overwrite another recovery's carry-in (Step 4e sets one, but it
+      // is gated on "no live TP" so the two are mutually exclusive in
+      // practice — this makes the exclusivity explicit instead of implicit).
+      this._recoveredCarryInQty.lte(0)
+    ) {
+      // Refresh the snapshot first: Steps 4a/4e may have mutated this.orders /
+      // processedQuantityMap since the last recalculation, and a stale
+      // (e.g. zero) _visibleFillGross would make carry = Q on top of fills
+      // that ARE visible — a double count, i.e. an oversell (review round 3).
+      this.recalculateVWAP();
+      // Raw visible gross from the pass just above (captured BEFORE the
+      // carry-in fold — the carry must not count itself).
+      const visibleGross = this._visibleFillGross;
+      const carry = this._recoveredGrossInventory.minus(visibleGross);
+      // The implied vwap is read from its OWN field: the recalculateVWAP()
+      // above already priced `this.vwap` from the visible fills (branch 1),
+      // which is exactly the subset price the carry-in exists to correct.
+      const impliedVwap = this._tpImpliedVwap;
+      if (carry.gt(0) && impliedVwap.gt(0)) {
+        this._recoveredCarryInQty = carry;
+        // Pricing invariant (same as Step 4e's carry-in, round 4 N2): the
+        // carried cost must make the TOTAL cost reproduce the implied vwap:
+        //   (visibleCost + carryCost) / (visibleGross + carry) = implied vwap
+        // → carryCost = impliedVwap * Q - visibleCost   (Q = TP cover)
+        this._recoveredCarryInCost = this._recoveredGrossInventory
+          .mul(impliedVwap)
+          .minus(this._visibleFillCost);
+        if (this._recoveredCarryInCost.lt(0)) {
+          // Visible fills cost more than Q at the implied vwap —
+          // contradictory evidence. Don't corrupt the cost side: drop the
+          // carry-in cost (position still floored at Q by
+          // _recoveredGrossInventory) and surface it.
+          this._recoveredCarryInCost = new Decimal(0);
+          this.logVisibleAlert(
+            `tp_adopted_carry_in_inconsistent:${this.getStrategyId()}`,
+            `strategyId=${this.getStrategyId()} symbol=${this._symbol}: TP-adopted carry-in cost is ` +
+              `negative (visible fills cost ${this._visibleFillCost.toString()} > Q·vwap ` +
+              `${this._recoveredGrossInventory!.mul(impliedVwap).toString()}). Keeping the Q floor on ` +
+              `inventory; verify manually.`,
+          );
+        }
+        this._logger.info(
+          `[processInitialData] Step 4f: TP-adopted carry-in set to ${carry.toString()} ` +
+            `@ TP-implied vwap ${impliedVwap.toString()} (visible fill gross=${visibleGross.toString()}, ` +
+            `TP cover Q=${this._recoveredGrossInventory.toString()}).`,
+        );
+        // Re-derive vwap/inventory with the carry-in folded in. Branch 1 of
+        // recalculateVWAP prices from (visibleCost + carryCost)/(Q) = the TP
+        // implied vwap by construction, and inventory = max(Q, Q) = Q.
+        this.recalculateVWAP();
       }
     }
 
@@ -5726,6 +5982,8 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
     // The TP-filled path and `cleanup()` clear the same set.
     this._recoveredGrossInventory = null;
     this._pendingGrossRecovery = false;
+    this._tpRecoveredPricing = false;
+    this._tpImpliedVwap = new Decimal(0);
     this._recoveredCarryInQty = new Decimal(0);
     this._recoveredCarryInCost = new Decimal(0);
     this._recoveryPricingLocked = false;
@@ -5743,6 +6001,8 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
     this._recoveredNetPosTime = 0;
     this._recoveredGrossInventory = null;
     this._pendingGrossRecovery = false;
+    this._tpRecoveredPricing = false;
+    this._tpImpliedVwap = new Decimal(0);
     this._recoveredCarryInQty = new Decimal(0);
     this._recoveredCarryInCost = new Decimal(0);
     this._recoveryPricingLocked = false;
@@ -5854,6 +6114,14 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
       // by strategyId). Used as safety check: if net position <= 0, skip TP
       // placement to prevent TP storms from stale inventory recovery.
       fetchStrategyNetPosition: true,
+      // Fetch the strategy's FULL order history from the DB. The venue's
+      // "all orders" endpoints window-cap history (Binance futures ~7 days,
+      // spot 24h between startTime/endTime), so a restart cannot see an older
+      // cycle from the venue alone — the DB is the only complete record
+      // (Strategy 705: the current cycle's BUY fills from 16 days back were
+      // invisible, the position came back UNCOVERED). Step 4e merges this DB
+      // history with the venue history as a fallback evidence source.
+      fetchStrategyOrderHistory: true,
     };
   }
 }

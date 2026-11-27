@@ -6,6 +6,7 @@ import {
   InternalTransfer,
   Kline,
   KlineInterval,
+  Order,
   StrategyPerformance,
   Trade,
 } from '@itrade/core';
@@ -1024,6 +1025,17 @@ export class TypeOrmDataManager implements IDataManager {
   async getStrategyNetPosition(strategyId: number, symbol: string): Promise<Decimal> {
     this.ensureInitialized();
     return await this.orderRepository.getStrategyNetPosition(strategyId, symbol);
+  }
+
+  /**
+   * 🆕 Full order history for a strategy+symbol from the database — the only
+   * source that is NOT window-capped like the venue endpoints (see
+   * OrderRepository.getStrategyOrders). Returns data-manager entities that
+   * structurally implement the core `Order` interface.
+   */
+  async getStrategyOrders(strategyId: number, symbol: string): Promise<Order[]> {
+    this.ensureInitialized();
+    return await this.orderRepository.getStrategyOrders(strategyId, symbol);
   }
 
   async getStrategyPositionSummary(
