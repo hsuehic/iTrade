@@ -173,6 +173,25 @@ export async function loadInitialDataForStrategy(
     }
   }
 
+  // 3.9 Load Symbol Info (tickSize, stepSize, precisions)
+  if (typedInitialData.fetchSymbolInfo) {
+    logger?.info(`📐 Fetching symbol info for ${symbol}`);
+    try {
+      const symbolInfo = await exchange.getSymbolInfo(symbol);
+      if (symbolInfo && symbolInfo.tickSize) {
+        result.symbolInfo = symbolInfo;
+        logger?.info(`✅ Loaded symbol info: tickSize=${symbolInfo.tickSize.toString()}`);
+      } else {
+        logger?.warn(
+          `⚠️ Symbol info for ${symbol} missing tickSize — strategies keep their relative-tolerance guards`,
+        );
+      }
+    } catch (err) {
+      // Non-fatal: strategies fall back to their relative-tolerance guards
+      logger?.warn(`⚠️ Failed to load symbol info: ${(err as Error).message}`);
+    }
+  }
+
   logger?.info(`✅ Initial data loaded for ${symbol}`);
   return result as InitialDataResult;
 }

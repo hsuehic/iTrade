@@ -67,6 +67,7 @@ export interface InitialDataConfig {
     enabled: boolean;
     depth?: number; // Order book depth (default: 20)
   };
+  fetchSymbolInfo?: boolean; // Fetch exchange symbol metadata (tickSize, stepSize, precisions)
 
   // Strategy-specific data
   fetchStrategyNetPosition?: boolean; // Fetch net position for the specific strategy and symbol
@@ -86,6 +87,7 @@ export interface InitialDataResult {
   // Market data
   ticker?: Ticker;
   orderBook?: OrderBook;
+  symbolInfo?: SymbolInfo; // Exchange metadata (tickSize, stepSize, precisions)
 
   // Strategy-specific data
   strategyNetPosition?: Decimal;
