@@ -13,6 +13,7 @@ import {
   SignalMetaData,
   InitialDataResult,
   OrderSide,
+  PrecisionUtils,
   OrderBook,
   Kline,
   KlineInterval,
@@ -324,6 +325,15 @@ export class MarketMakerGridStrategy extends BaseStrategy<MarketMakerGridParamet
   private lastBid: Decimal | null = null;
   private lastAsk: Decimal | null = null;
   private lastOrderBookReceivedAt: number = 0;
+  /**
+   * Venue tick size for this symbol (from fetchSymbolInfo initial data).
+   * pricesEffectivelyEqual compares at tick granularity when this is known:
+   * the engine rounds every order price to the venue tick (HALF_UP), so two
+   * prices that tick-round identically would be re-listed at the SAME price
+   * - cancel/replacing between them is pure churn. null = not loaded, guards
+   * fall back to the 0.01% relative tolerance.
+   */
+  private _tickSize: Decimal | null = null;
   private readonly orderBookStaleMs = 30000;
 
   /** Filled base inventory (bought, not yet sold). Bootstrapped from SQL net position. */
@@ -459,11 +469,28 @@ export class MarketMakerGridStrategy extends BaseStrategy<MarketMakerGridParamet
    * "effectively equal" when their relative difference is below 0.01%
    * (1 basis point), which is well below any realistic level gap percent
    * and below typical exchange tick sizes for liquid pairs.
+   *
+   * When the venue tick size is known (fetchSymbolInfo), the comparison is
+   * exact instead: both prices are rounded to the venue tick the same way
+   * the engine's order path does (PrecisionUtils.roundPrice, HALF_UP) and
+   * compared for equality. On low-priced symbols one tick can exceed 1bp
+   * (WLD at 0.24: tick 0.0001 = 4.15bp), and there the 1bp tolerance lets a
+   * sub-tick drift through as a "change" - a cancel/replace that re-lists
+   * the identical venue price (the strategy-786 class of churn, fixed in
+   * LadderEntrySingleTPStrategy on 2026-11-27; same fix here).
    */
   private pricesEffectivelyEqual(a: Decimal, b: Decimal): boolean {
     if (a.eq(b)) return true;
     if (a.isZero() || b.isZero()) return false;
     if (a.isNegative() || b.isNegative()) return false;
+    if (this._tickSize && this._tickSize.gt(0)) {
+      // Delegate to the engine's own rounding (PrecisionUtils.roundPrice,
+      // HALF_UP) so this equality can never drift from what the venue would
+      // actually list.
+      return PrecisionUtils.roundPrice(a, this._tickSize).eq(
+        PrecisionUtils.roundPrice(b, this._tickSize),
+      );
+    }
     const relDiff = a.sub(b).abs().div(Decimal.min(a, b));
     return relDiff.lt(new Decimal('0.0001')); // 0.01% tolerance
   }
@@ -1402,6 +1429,13 @@ export class MarketMakerGridStrategy extends BaseStrategy<MarketMakerGridParamet
     const signals: StrategyResult[] = [];
     this.updateOrderBook(initialData.orderBook);
 
+    // Venue tick size for pricesEffectivelyEqual (see its comment): prices that
+    // tick-round to the same venue price are equal, so a reprice never
+    // cancel/replaces an order that would be re-listed at the identical price.
+    if (initialData.symbolInfo?.tickSize && initialData.symbolInfo.tickSize.gt(0)) {
+      this._tickSize = initialData.symbolInfo.tickSize;
+    }
+
     // Bootstrap filled inventory from SQL net position (long-only: clamp at 0)
     if (initialData.strategyNetPosition !== undefined) {
       this.inventoryQty = Decimal.max(initialData.strategyNetPosition, new Decimal(0));
@@ -2039,6 +2073,8 @@ export class MarketMakerGridStrategy extends BaseStrategy<MarketMakerGridParamet
       fetchBalance: true,
       fetchOrderBook: { enabled: true, depth: 5 },
       fetchStrategyNetPosition: true,
+      // Venue tick size for pricesEffectivelyEqual (tick-granularity compare).
+      fetchSymbolInfo: true,
     };
   }
 }

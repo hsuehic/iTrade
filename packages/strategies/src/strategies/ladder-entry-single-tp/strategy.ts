@@ -12,6 +12,7 @@ import {
   SignalType,
   InitialDataResult,
   OrderSide,
+  PrecisionUtils,
 } from '@itrade/core';
 import Decimal from 'decimal.js';
 import { silentLogger } from '../../utils/silent-logger';
@@ -357,6 +358,20 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
    */
   private _reinitEntry0Floor: Decimal | null = null;
 
+  /**
+   * Venue tick size for the strategy's symbol, loaded from the exchange's
+   * symbol metadata via getInitialDataConfig().fetchSymbolInfo. The engine
+   * rounds every order price to this tick (PrecisionUtils.roundPrice,
+   * HALF_UP) before sending it to the venue, so price-equality guards must
+   * compare at tick granularity: two prices that differ sub-tick are the
+   * SAME venue price, and a cancel/replace between them is pure churn
+   * (extra race window + duplicate push notification, seen on strategy
+   * 786 WLD/USDC 2026-11-27: entry 0 re-placed twice at an identical 0.2413).
+   * `null` until loaded (or when the exchange provides none) - guards then
+   * fall back to the legacy relative-tolerance comparison.
+   */
+  private _tickSize: Decimal | null = null;
+
   /** Cap-fallback intervals tolerated before one re-anchoring reset. */
   private readonly _capPinnedGuardMaxSkips = 4;
 
@@ -652,8 +667,15 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
       this.maxEntryPrice.gt(0) && this.maxEntryPrice.lt(floor)
         ? this.maxEntryPrice
         : floor;
+    // Compare at venue-tick granularity: a candidate that tick-rounds to the
+    // floor itself is NOT a lower re-anchor (the venue would list the same
+    // price), so it must not be blocked. Without a tick size the raw Decimal
+    // comparison is the best available.
     const candidateEntry0 = this.computeEntry0Price(candidateRef);
-    return candidateEntry0 !== null && candidateEntry0.lt(effectiveFloor);
+    if (candidateEntry0 === null) return false;
+    return this.roundToVenueTick(candidateEntry0).lt(
+      this.roundToVenueTick(effectiveFloor),
+    );
   }
 
   /**
@@ -3272,6 +3294,14 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
     this.referencePriceWasReversedFromTp = false;
     const isReinit = this._needsReinit;
 
+    // Venue tick size for the price-equality guards (see _tickSize). Fetched on
+    // every initial-data load (start AND each reset-driven reinit) so a tick
+    // change on the venue side is picked up too. Missing symbolInfo keeps the
+    // previously loaded value; guards fall back to relative tolerance when null.
+    if (initialData.symbolInfo?.tickSize && initialData.symbolInfo.tickSize.gt(0)) {
+      this._tickSize = initialData.symbolInfo.tickSize;
+    }
+
     // Remember which own orders the REST snapshot carried: those are the ones the
     // recovery below can price, re-anchor on and claim. An entry from this set that
     // is still unclaimed once the recovery finished is genuinely not part of the
@@ -4932,27 +4962,41 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
   }
 
   /**
+   * Round a price exactly the way the venue-bound order path does — a direct
+   * delegation to PrecisionUtils.roundPrice with the venue tick (HALF_UP).
+   * Comparing tick-rounded prices makes "unchanged" mean "the exchange would
+   * list the same price", which is the only equality that matters for
+   * avoiding pointless cancel/replace churn. Delegating (instead of
+   * re-implementing the rounding here) guarantees the guard can never drift
+   * from the engine's rounding semantics.
+   */
+  private roundToVenueTick(price: Decimal): Decimal {
+    if (!this._tickSize || this._tickSize.lte(0)) return price;
+    return PrecisionUtils.roundPrice(price, this._tickSize);
+  }
+
+  /**
    * True when a resetInterval reset would place entry 0 at effectively the
-   * same price it already has — i.e. the rebuild cannot change the entry price
-   * and cancel/replace would be pure churn (extra cancel-replace race window,
-   * extra rate-limit pressure, no better fill price).
+   * same price it already has — i.e. the venue would list the SAME price
+   * after the engine's tick rounding, so cancel/replace is pure churn
+   * (extra cancel-replace race window, extra rate-limit pressure, a
+   * duplicate "Order Placed" push, and no better fill price).
    *
-   * Happens in production whenever `maxEntryPrice` pins entry 0 (the active WLD
-   * ladder strategies run caps of 0.435–0.46 while the market trades above the
-   * cap → every rebuild yields exactly the cap price) and whenever the
-   * recomputed price differs only by sub-tick / Decimal precision drift.
-   *
-   * Mirrors the 0.01% (1bp) relative tolerance of
-   * MarketMakerGridStrategy.pricesEffectivelyEqual, which fixed the same class
-   * of pointless cancel-replace cycles for the grid strategy.
-   *
-   * Tradeoff: the tolerance is relative, so it widens with the price scale — 1bp
-   * is ~0.0000044 on a 0.44 entry (far below the exchange tick, i.e. exactly the
-   * sub-tick drift this absorbs) but ~$6 on a 60k BTC entry, where it could skip
-   * a genuinely improved price. The ladder strategies in production run
-   * low-priced alt pairs; if this guard is ever applied to a high-priced symbol,
-   * compare against the tick size instead (absolute difference <= 1 tick) —
-   * the strategy does not currently receive tickSize.
+   * Two comparison levels, most precise first:
+   * 1. tick size known (fetchSymbolInfo): both prices are rounded to the
+   *    venue tick (HALF_UP, exactly like PrecisionUtils.roundPrice on the
+   *    order path) and compared for equality. This is exact: a reset only
+   *    passes when the new order would rest at a DIFFERENT venue price.
+   *    Production bug this fixes (strategy 786, WLD/USDC, 2026-11-27):
+   *    tick=0.0001 on a 0.2413 entry = 4.15bp per tick, but the old guard's
+   *    tolerance was 1bp. bid0 drifting up by ~1-2bp computed a "new" entry
+   *    price like 0.2413310 that passed the 1bp guard, yet tick-rounded back
+   *    to the identical 0.2413 -> the order was cancelled and re-placed at
+   *    the same price every resetInterval, each re-placement pushing an
+   *    "Order Placed" notification.
+   * 2. tick size unknown (not loaded / exchange provides none): legacy 1bp
+   *    relative tolerance, mirroring
+   *    MarketMakerGridStrategy.pricesEffectivelyEqual.
    */
   private isEntry0PriceEffectivelyUnchanged(
     originPrice: Decimal,
@@ -4960,6 +5004,9 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
   ): boolean {
     if (originPrice.eq(newPrice)) return true;
     if (originPrice.lte(0) || newPrice.lte(0)) return false;
+    if (this._tickSize && this._tickSize.gt(0)) {
+      return this.roundToVenueTick(originPrice).eq(this.roundToVenueTick(newPrice));
+    }
     const relDiff = newPrice
       .sub(originPrice)
       .abs()
@@ -5153,12 +5200,18 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
         // Monotonic guard: a reset may only RAISE entry 0 (see the block comment
         // above). A lower rebuild price is refused — the existing, higher resting
         // order is kept so the market's decline can reach it.
+        // The comparison runs at venue-tick granularity when the tick size is
+        // known (isEntry0PriceEffectivelyUnchanged already returned false, so
+        // reaching here means the venue prices differ — but an unrounded
+        // comparison could still see a "raise" that the tick rounding erases).
         //
         // EXCEPTION - maxEntryPrice tightening: maxEntryPrice is a RISK limit and
         // outranks the no-lowering rule. If an operator lowers the cap below the
         // price the resting entry 0 was placed at, that order already breaches its
         // limit and refusing the reset would keep it there forever. Allow the
         // reset — the rebuild then lands at the (lower) cap, which is the point.
+        const venueOrigin = this.roundToVenueTick(originEntry0Price);
+        const venueNew = this.roundToVenueTick(newEntry0Price);
         if (this.maxEntryPrice.gt(0) && originEntry0Price.gt(this.maxEntryPrice)) {
           this._logger.warn(
             `[checkAndPerformReset] Entry-price guard: EXTRA reset allowed — the ` +
@@ -5166,7 +5219,7 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
               `maxEntryPrice ${this.maxEntryPrice.toString()}; the risk cap outranks ` +
               `the no-lowering rule.`,
           );
-        } else if (!newEntry0Price.gt(originEntry0Price)) {
+        } else if (!venueNew.gt(venueOrigin)) {
           // debug: same per-tick re-evaluation as the price-unchanged guard above.
           this._logger.debug(
             `[checkAndPerformReset] Entry-price guard: skipping reset — the ` +
@@ -5779,6 +5832,10 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
       fetchOpenOrders: true,
       fetchBalance: true,
       fetchOrderBook: { enabled: true, depth: 5 },
+      // Venue tick size for the resetInterval price-unchanged guard: the engine
+      // rounds every order price to this tick, so "same price" must be judged at
+      // tick granularity (see isEntry0PriceEffectivelyUnchanged).
+      fetchSymbolInfo: true,
       // Fetch recent order history to recover FILLED entry orders on restart.
       // openOrders only contains NEW / PARTIALLY_FILLED — FILLED orders are
       // NOT included. Without order history, the strategy cannot know which
