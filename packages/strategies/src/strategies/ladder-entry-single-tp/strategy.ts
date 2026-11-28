@@ -2989,6 +2989,30 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
           metadata.entryPrice = (order.averagePrice || order.price)?.toString();
         }
         this.processedQuantityMap.set(order.clientOrderId, totalFilled);
+        // 🆕 Strategy 789 (2026-11-28, false `reset_drops_position`): a FULLY
+        // FILLED take-profit must credit the fill increment to `tpFilledQty`.
+        // The increment (not the total) is correct here: a TP that partially
+        // filled earlier already booked its partial in the PARTIALLY_FILLED
+        // branch above, so only the delta between totalFilled and the last
+        // processed quantity is new. Without this, `resetLadder()`'s still-held
+        // check `inventoryQty - tpFilledQty > 0` saw the full inventory as
+        // unsold on every normal cycle end (TP fill → handleTpFilled →
+        // resetLadder) and raised a critical `reset_drops_position` push for a
+        // healthy closed cycle (production: 7 false CRITICAL pushes for
+        // strategies 785/788/789 in under a day). The state itself is cleared by
+        // resetLadder() right after, so this bookkeeping only needs to hold
+        // until that call reads it.
+        if (metadata.signalType === SignalType.TakeProfit) {
+          const tpFillIncrement = totalFilled.minus(lastProcessed);
+          if (tpFillIncrement.gt(0)) {
+            this.tpFilledQty = this.tpFilledQty.plus(tpFillIncrement);
+            this._logger.debug(
+              `[handleOrderUpdates] TP FULL fill: booked ${tpFillIncrement.toString()} ` +
+                `into tpFilledQty (now ${this.tpFilledQty.toString()} of ` +
+                `inventory ${this.inventoryQty.toString()}).`,
+            );
+          }
+        }
 
         if (metadata.signalType === SignalType.Entry) {
           signals.push(...this.handleEntryFilled(order, metadata));
