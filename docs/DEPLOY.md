@@ -306,19 +306,34 @@ chmod 600 ~/.ssh/authorized_keys
 git push origin main
 ```
 
-进入 GitHub 仓库 → **Actions** 标签页，查看 `Deploy to GCE` 工作流执行情况。
+进入 GitHub 仓库 → **Actions** 标签页，查看 `Build Images` 工作流执行情况。构建成功后**不会自动部署** — 部署需要手动触发（见 5.4 / 5.5）。
 
-### 5.4 手动触发部署（强制重建）
+### 5.4 部署到 GCE（手动触发）
 
-如需强制重建所有镜像（清除缓存）：
+进入 **Actions → Deploy to GCE → Run workflow**：
 
-1. 进入 **Actions → Deploy to GCE → Run workflow**
-2. 勾选 `Force rebuild all Docker images (no cache)`
-3. 点击 **Run workflow**
+| 输入项      | 说明                                                                                                                                                                                                                                 |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `image_tag` | 留空（推荐）= 自动解析 main 上最近一次成功 `Build Images` 的 commit SHA（即最新构建）；填 commit SHA（完整 40 位或 7 位以上短前缀均可，自动解析为完整 SHA）= 回滚到该版本；其他值 = 按 GHCR 字面 tag 部署（需匹配 `[A-Za-z0-9._-]`） |
 
-### 5.5 手动部署到自建服务器（SHS）
+说明：
 
-工作流 **Deploy to self hosted Server** 只支持手动触发，不会在 push 时运行，也不会重新构建镜像。它复用 `Deploy to GCE` 已经推到 GHCR 的 `console`、`schema-migrator`、`web` 镜像（标签为 commit SHA），再通过 SSH 在自建服务器上执行 `deploy/deploy-remote.sh`。服务器上需要已有 Docker、`/opt/itrade/.env.console`、`.env.db`、`.env.web`，以及对应的 `authorized_keys`。目标 commit 必须已经由 GCE 工作流构建成功。
+- 留空时解析到的是**构建 SHA**而非 `latest` tag，`docker ps` 里仍能看到 commit SHA，保留线上版本可验证性
+- 目标 tag 的镜像必须已由 `Build Images` 构建并推到 GHCR，否则会在「Verify built images exist」一步失败
+- 每次手动部署**总是运行 schema-migrator**（幂等），保证 DB 与所部署镜像一致
+
+**强制重建所有镜像（清除缓存）**：进入 **Actions → Build Images → Run workflow**，勾选 `Force rebuild all Docker images (no cache)`。
+
+### 5.5 部署到自建服务器（SHS，手动触发）
+
+进入 **Actions → Deploy to self hosted Server → Run workflow**：
+
+| 输入项          | 说明                                                                   |
+| --------------- | ---------------------------------------------------------------------- |
+| `image_tag`     | 同 5.4：留空 = 最新构建；commit SHA（含短前缀）= 回滚；其他 = 字面 tag |
+| `start_console` | 默认 **false**。见下方防双活说明                                       |
+
+工作流不构建镜像，复用 `Build Images` 推到 GHCR 的 `console`、`schema-migrator`、`web` 镜像，再通过 SSH 在自建服务器上执行 `deploy/deploy-remote.sh`。服务器上需要已有 Docker、`/opt/itrade/.env.console`、`.env.db`、`.env.web`，以及对应的 `authorized_keys`。
 
 在 **Settings → Secrets and variables → Actions** 添加以下 repository secrets。`SHS_KEY` 与 `GCE_SSH_PRIVATE_KEY` 一样，填私钥的 base64，不要填 PEM 原文或本地路径。
 
@@ -337,12 +352,10 @@ base64 -w 0 deploy/envs/self_hosted_server_deploy_key
 | `SHS_USER`  | SSH 用户名              |
 | `SHS_KEY`   | SSH 私钥的 base64       |
 
-触发方式：
+**⚠️ console 防双活（duelling-console）保护**：GCE 和 SHS 使用同一份 DB 镜像（恢复副本）与相同的交易所 API keys。两个 console 同时运行会重复下真实订单（2026-11-27 事故：60 秒内 8 笔重复 Binance 订单）。因此：
 
-1. 确认该 commit 的 `Deploy to GCE` 已经成功（镜像已在 GHCR）
-2. 进入 **Actions → Deploy to self hosted Server → Run workflow**
-3. 选择对应分支；要部署某个已构建的旧 commit 时，把完整 SHA 填进 `commit_sha`（留空则用所选分支的 HEAD）
-4. 点击 **Run workflow**
+- `start_console` 默认 **false**：部署只更新 web/schema-migrator/adminer，console 保持停止（脚本通过 `SKIP_CONSOLE=true` 实现）
+- 只有在 SHS 的 strategies/exchange keys 已处理后，才勾选 `start_console=true` 启动 SHS console
 
 ### 5.6 工作流程说明
 
@@ -350,18 +363,28 @@ base64 -w 0 deploy/envs/self_hosted_server_deploy_key
 push to main
     │
     ▼
-GitHub Actions Runner (ubuntu-latest)
+Build Images（自动）
+    │  构建 deps/console/schema-migrator/web 镜像 → 推送 GHCR（<sha> 与 latest 双 tag）
+    │  不部署，到此结束
     │
-    ├─ Checkout 代码（获取 commit SHA 用于日志）
-    ├─ 配置 SSH Agent（注入私钥）
-    ├─ 将 GCE 加入 known_hosts
+    ├─ 手动触发 ──▶ Deploy to GCE（Actions → Run workflow）
+    │                ├─ 解析 image_tag（空 = 最新构建 SHA；SHA = 回滚；其他 = 字面 tag）
+    │                ├─ Checkout 对应 commit 的 compose/deploy 文件
+    │                ├─ 验证 GHCR 镜像存在
+    │                ├─ 配置 SSH Agent
+    │                └─ SSH 到 GCE 执行 deploy-remote.sh
+    │                    ├─ 下载 docker-compose.prod.yml
+    │                    ├─ 预拉取新镜像（零停机）
+    │                    ├─ 运行 schema-migrator（幂等，恒执行）
+    │                    ├─ 重建 console/web/adminer
+    │                    └─ 清理旧镜像
     │
-    └─ SSH 到 GCE 执行：
-        ├─ git fetch && git reset --hard origin/main
-        ├─ docker compose build
-        ├─ docker compose up -d
-        ├─ docker image prune -f（清理旧镜像）
-        └─ docker compose ps（打印状态）
+    └─ 手动触发 ──▶ Deploy to self hosted Server（Actions → Run workflow）
+                     ├─ 同样的 image_tag 解析 + 镜像验证
+                     └─ SSH 到 SHS 执行 deploy-remote.sh
+                         ├─ 同样的预拉取 + 选择性重建
+                         ├─ start_console=false（默认）→ SKIP_CONSOLE=true：console 保持停止
+                         └─ 只重建 web/adminer
 ```
 
 ---

@@ -2,14 +2,30 @@
 # =============================================================
 # deploy-remote.sh — Runs on the GCE instance during CI/CD deploy
 # =============================================================
-# Called by .github/workflows/deploy.yml after SCP to the server.
+# Called by .github/workflows/deploy.yml (GCE) and
+# .github/workflows/deploy-shs.yml (self-hosted server) after SCP.
 #
 # Required environment variables (passed by the CI runner):
 #   GITHUB_REPOSITORY  — e.g. org/iTrade
-#   COMMIT_SHA         — full git SHA being deployed
+#   COMMIT_SHA         — full git SHA whose compose/deploy files are used
 #   GHCR_TOKEN         — GitHub Container Registry token
 #   GH_ACTOR           — GitHub actor (for GHCR login)
 #   IMAGE_PREFIX       — e.g. ghcr.io/org/itrade
+#
+# Optional environment variables:
+#   IMAGE_TAG          — GHCR tag to deploy (default: $COMMIT_SHA).
+#                        The deploy workflows resolve it to the latest
+#                        build SHA, an explicit rollback SHA, or a literal
+#                        tag before calling this script.
+#   SCHEMA_CHANGED     — 'true' runs the schema-migrator before
+#                        recreating app containers (default: true).
+#   SKIP_CONSOLE       — 'true' leaves the console container stopped
+#                        after the deploy (web/schema-migrator/adminer
+#                        still update). Used on the self-hosted server
+#                        while the duelling-console risk is unresolved
+#                        (GCE and SHS share the same exchange API keys;
+#                        two live consoles place duplicate real orders).
+#                        Default: unset/false — GCE behavior unchanged.
 #
 # SSL/proxy is handled externally by nginx-proxy-manager.
 # This script only manages: db, schema-migrator, console, web.
@@ -20,6 +36,50 @@ set -euo pipefail
 APP_DIR="/opt/itrade/app"
 COMPOSE_FILE="$APP_DIR/docker-compose.prod.yml"
 DEPLOY_START=$(date +%s)
+
+# SKIP_CONSOLE must be resolved EARLY (before any failure can exit the
+# script) so the EXIT-trap guard below covers every exit path.
+SKIP_CONSOLE="${SKIP_CONSOLE:-false}"
+
+# Duelling-console guard (self-hosted server): when SKIP_CONSOLE=true, the
+# console container must not be left running no matter how this script ends.
+# The EXIT trap re-checks on every exit path — success, failed migration,
+# failed health check — and stops a running console as a last resort.
+# All `docker compose up` invocations in this script either name explicit
+# services without console (db, schema-migrator) or pass --no-deps
+# (console/web/adminer), so nothing below should start it; this guard is
+# defense-in-depth.
+if [ "$SKIP_CONSOLE" = "true" ]; then
+  console_guard() {
+    local rc=$?
+    local state
+    # Capture inspect output WITHOUT an || fallback clobbering it: the
+    # "No such object" error text is the signal that the container is
+    # absent (the normal post-deploy shape on SHS — it was rm -f'd).
+    # Classification: true=running, false=stopped, "No such object"=
+    # absent (all three verified); anything else = docker broken → warn.
+    state=$(docker inspect --format='{{.State.Running}}' itrade-console 2>&1) || true
+    if [ "$state" = "true" ]; then
+      echo "❌ SKIP_CONSOLE=true but itrade-console is running — stopping it now"
+      docker compose -f "$COMPOSE_FILE" stop console 2>/dev/null \
+        || docker stop itrade-console 2>/dev/null || true
+      state=$(docker inspect --format='{{.State.Running}}' itrade-console 2>&1) || true
+      if [ "$state" = "true" ]; then
+        echo "❌ Could not stop itrade-console (deploy exit code was $rc) — MANUAL INTERVENTION REQUIRED"
+        exit 1
+      fi
+      echo "  ✅ itrade-console stopped by exit-guard"
+    elif [ "$state" = "false" ] || [[ "$state" == *"No such object"* ]]; then
+      echo "  ✅ Exit-guard verified: itrade-console not running"
+    else
+      echo "  ⚠️  Exit-guard could not verify console state (docker error: $state; deploy exit code was $rc)"
+      echo "      MANUALLY verify itrade-console is stopped on the self-hosted server."
+    fi
+    exit "$rc"
+  }
+  trap console_guard EXIT
+  echo "▶ SKIP_CONSOLE=true — console stays stopped (duelling-console safeguard, exit-guard armed)"
+fi
 
 wait_for_db_healthy() {
   local timeout="${1:-30}"
@@ -101,11 +161,13 @@ echo "  ✅ All environment files present"
 echo "▶ Logging in to GHCR..."
 echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GH_ACTOR" --password-stdin
 
-export CONSOLE_IMAGE="$IMAGE_PREFIX/console:$COMMIT_SHA"
-export SCHEMA_MIGRATOR_IMAGE="$IMAGE_PREFIX/schema-migrator:$COMMIT_SHA"
-export WEB_IMAGE="$IMAGE_PREFIX/web:$COMMIT_SHA"
+export IMAGE_TAG="${IMAGE_TAG:-$COMMIT_SHA}"
+export CONSOLE_IMAGE="$IMAGE_PREFIX/console:$IMAGE_TAG"
+export SCHEMA_MIGRATOR_IMAGE="$IMAGE_PREFIX/schema-migrator:$IMAGE_TAG"
+export WEB_IMAGE="$IMAGE_PREFIX/web:$IMAGE_TAG"
 
 echo "▶ Pre-pulling new images (services still running)..."
+echo "  Image tag: $IMAGE_TAG"
 PULL_START=$(date +%s)
 
 docker compose -f "$COMPOSE_FILE" pull console schema-migrator web
@@ -193,15 +255,22 @@ for cname in itrade-console itrade-web itrade-adminer; do
   docker rm -f "$cname" 2>/dev/null || true
 done
 
-echo "▶ Starting console, web, and adminer services..."
+# SKIP_CONSOLE was resolved at the top of the script (before the EXIT
+# trap was armed); only the service list derives from it here.
+APP_SERVICES=(console web adminer)
+if [ "$SKIP_CONSOLE" = "true" ]; then
+  APP_SERVICES=(web adminer)
+fi
+
+echo "▶ Starting ${APP_SERVICES[*]} services..."
 echo "▶ Verifying database is still healthy before app startup..."
 if ! DB_ELAPSED_BEFORE_APPS=$(wait_for_db_healthy 30); then
-  echo "❌ Database is not healthy, aborting console/web startup"
+  echo "❌ Database is not healthy, aborting app startup"
   docker compose -f "$COMPOSE_FILE" logs --tail=20 db
   exit 1
 fi
 echo "  ✅ Database healthy before startup (waited ${DB_ELAPSED_BEFORE_APPS}s)"
-docker compose -f "$COMPOSE_FILE" up -d --no-build --no-deps console web adminer
+docker compose -f "$COMPOSE_FILE" up -d --no-build --no-deps "${APP_SERVICES[@]}"
 
 echo "▶ Waiting for web service to be healthy..."
 WEB_TIMEOUT=90

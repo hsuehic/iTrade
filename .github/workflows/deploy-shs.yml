@@ -2,14 +2,33 @@
 # iTrade — GitHub Actions CD: Deploy to self-hosted server (SHS)
 # =============================================================
 #
-# Trigger: manual dispatch only (Actions → Run workflow)
+# Trigger: manual dispatch only (Actions → Run workflow).
 #
-# Does not build images. Reuses the GHCR images already pushed by
-# "Deploy to GCE" for the same commit SHA:
-#   ghcr.io/<repo>/{console,schema-migrator,web}:<sha>
+# Does not build images. Deploys the GHCR images pushed by the
+# "Build Images" workflow (which runs automatically on push to
+# main):
+#   ghcr.io/<repo>/{console,schema-migrator,web}:<tag>
+#
+# Image tag resolution (input `image_tag`): same as Deploy to GCE —
+#   - empty  → the commit SHA of the most recent successful
+#              "Build Images" run on main (the latest build)
+#   - 40-hex commit SHA → deploy that SHA (rollback / re-deploy)
+#   - anything else     → treated as a literal GHCR tag (charset
+#              [A-Za-z0-9._-] validated)
 #
 # Then SSH to the self-hosted server and run deploy/deploy-remote.sh
 # (pre-pull → selective recreate; DB stays running).
+#
+# ⚠️  DUELLING-CONSOLE SAFEGUARD (2026-11-27 incident):
+# GCE and SHS run the SAME database image (restored copy) with the
+# SAME exchange API keys. Two running consoles = both trade the
+# same exchange accounts (8 duplicate real orders placed in
+# loops within 60 seconds). The SHS console has therefore been
+# deliberately stopped, and this workflow defaults to
+# start_console=false — the deploy updates web/schema-migrator/
+# adminer only and leaves console stopped. Only set
+# start_console=true after the SHS strategies/keys have been
+# neutralized.
 #
 # Required GitHub Secrets (injected as environment variables):
 #   SHS_HOST  → server IP or hostname
@@ -18,6 +37,7 @@
 #   SHS_KEY   → base64-encoded SSH private key (same as GCE_SSH_PRIVATE_KEY)
 #
 # Required GitHub Permissions:
+#   actions: read      → resolve the latest successful Build Images run
 #   packages: read → verify and let the server pull existing GHCR images
 # =============================================================
 
@@ -26,11 +46,16 @@ name: Deploy to self hosted Server
 on:
   workflow_dispatch:
     inputs:
-      commit_sha:
-        description: 'Commit SHA already built by Deploy to GCE. Empty = selected branch HEAD.'
+      image_tag:
+        description: 'Image tag to deploy. Empty = latest build on main (recommended); commit SHA (full or 7+ char prefix) = rollback; other = literal tag.'
         required: false
         default: ''
         type: string
+      start_console:
+        description: 'Start the console container on SHS (leave OFF unless duelling-console risk is cleared)'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: deploy-shs
@@ -48,6 +73,7 @@ jobs:
     permissions:
       contents: read
       packages: read
+      actions: read
     env:
       SHS_HOST: ${{ secrets.SHS_HOST }}
       SHS_PORT: ${{ secrets.SHS_PORT }}
@@ -55,37 +81,123 @@ jobs:
       SHS_KEY: ${{ secrets.SHS_KEY }}
 
     steps:
+      - name: Resolve image tag
+        id: resolve
+        env:
+          IMAGE_TAG_INPUT: ${{ github.event.inputs.image_tag }}
+          GITHUB_SHA_REF: ${{ github.sha }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          IMAGE_TAG=""
+          GIT_REF=""
+          # Commit-SHA inputs are case-insensitive; literal tags keep their case.
+          INPUT_LC=$(echo "${IMAGE_TAG_INPUT}" | tr '[:upper:]' '[:lower:]')
+
+          if [ -z "${IMAGE_TAG_INPUT}" ]; then
+            echo "▶ No tag given — resolving latest successful Build Images run on main..."
+            # Includes both push-triggered and manually-dispatched build runs —
+            # both produce valid images.
+            HTTP_CODE=$(curl -sSL -o /tmp/build-runs.json -w '%{http_code}' \
+              -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GITHUB_REPO}/actions/workflows/build-images.yml/runs?status=success&branch=main&per_page=1")
+            if [ "$HTTP_CODE" != "200" ]; then
+              echo "❌ GitHub API error listing Build Images runs (HTTP ${HTTP_CODE})."
+              exit 1
+            fi
+            LATEST_SHA=$(jq -r '.workflow_runs[0].head_sha // empty' /tmp/build-runs.json)
+            if [ -z "$LATEST_SHA" ]; then
+              echo "❌ No successful 'Build Images' run found on main — nothing to deploy."
+              echo "   Push to main first (build runs automatically), then retry."
+              exit 1
+            fi
+            IMAGE_TAG="$LATEST_SHA"
+            GIT_REF="$LATEST_SHA"
+            echo "  Resolved latest build → ${IMAGE_TAG:0:12}"
+          elif [[ "${INPUT_LC}" =~ ^[0-9a-f]{40}$ ]]; then
+            IMAGE_TAG="${INPUT_LC}"
+            GIT_REF="$IMAGE_TAG"
+            echo "▶ Deploying explicit commit SHA (rollback): ${IMAGE_TAG:0:12}"
+          elif [[ "${INPUT_LC}" =~ ^[0-9a-f]{7,39}$ ]]; then
+            # Short commit SHA (git log --oneline style) — resolve to full SHA.
+            # NOTE: a 7–39 char hex-only literal tag cannot be deployed this
+            # way (it is always treated as a SHA prefix); use a longer/different
+            # tag name for such releases.
+            echo "▶ Resolving short SHA ${INPUT_LC} via GitHub API..."
+            HTTP_CODE=$(curl -sSL -o /tmp/commit-resolve.json -w '%{http_code}' \
+              -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GITHUB_REPO}/commits/${INPUT_LC}")
+            if [ "$HTTP_CODE" = "404" ] || [ "$HTTP_CODE" = "422" ]; then
+              # Not a commit — fall back to treating it as a literal tag.
+              # (Nonexistent tags are caught by the 'Verify built images
+              # exist' step below.) Keep the user's original case.
+              echo "  '${INPUT_LC}' is not a known commit (HTTP ${HTTP_CODE}) — trying literal tag."
+              IMAGE_TAG="${IMAGE_TAG_INPUT}"
+              GIT_REF="${GITHUB_SHA_REF}"
+              echo "▶ Deploying literal tag '${IMAGE_TAG}' (compose/deploy files from dispatch HEAD ${GIT_REF:0:12})"
+            elif [ "$HTTP_CODE" != "200" ]; then
+              echo "❌ GitHub API error resolving '${INPUT_LC}' (HTTP ${HTTP_CODE})."
+              exit 1
+            else
+              IMAGE_TAG=$(jq -r '.sha' /tmp/commit-resolve.json)
+              GIT_REF="$IMAGE_TAG"
+              echo "▶ Deploying commit (rollback): ${IMAGE_TAG:0:12}"
+            fi
+          elif [[ "${IMAGE_TAG_INPUT}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+            IMAGE_TAG="${IMAGE_TAG_INPUT}"
+            GIT_REF="${GITHUB_SHA_REF}"
+            if [ "${INPUT_LC}" = "latest" ]; then
+              echo "⚠️  Tag 'latest' is allowed but NOT recommended:"
+              echo "   docker ps would show ':latest', losing the commit-SHA verification convention."
+              echo "   Leave image_tag empty instead — it resolves to the latest build SHA."
+            fi
+            echo "▶ Deploying literal tag '${IMAGE_TAG}' (compose/deploy files from dispatch HEAD ${GIT_REF:0:12})"
+          else
+            echo "❌ Invalid image_tag '${IMAGE_TAG_INPUT}'"
+            echo "   Allowed: empty (latest build), a commit SHA (full or 7+ char prefix), or a tag of [A-Za-z0-9._-]."
+            exit 1
+          fi
+
+          echo "image_tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "git_ref=${GIT_REF}" >> "$GITHUB_OUTPUT"
+          echo "Deploy image tag: ${IMAGE_TAG}"
+
+      # start_console=false (default) → SKIP_CONSOLE=true passed to
+      # deploy-remote.sh; the automatic safeguard.
+      - name: Resolve console start flag
+        id: console_flag
+        env:
+          START_CONSOLE_INPUT: ${{ github.event.inputs.start_console }}
+        run: |
+          if [ "${START_CONSOLE_INPUT}" = "true" ]; then
+            SKIP_CONSOLE="false"
+          else
+            SKIP_CONSOLE="true"
+          fi
+          echo "skip_console=${SKIP_CONSOLE}" >> "$GITHUB_OUTPUT"
+          echo "skip_console=${SKIP_CONSOLE} (start_console=${START_CONSOLE_INPUT})"
+
       - name: Checkout code
         uses: actions/checkout@v5
         with:
+          ref: ${{ steps.resolve.outputs.git_ref }}
           fetch-depth: 1
 
-      - name: Resolve image commit
-        id: image
+      - name: Verify built images exist
+        env:
+          IMAGE_TAG: ${{ steps.resolve.outputs.image_tag }}
         run: |
-          INPUT_SHA="${{ github.event.inputs.commit_sha }}"
-          if [ -n "$INPUT_SHA" ]; then
-            git fetch --no-tags --depth=1 origin "$INPUT_SHA"
-            SHA=$(git rev-parse FETCH_HEAD)
-          else
-            SHA="${{ github.sha }}"
-          fi
-
           REPO_LC=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
-          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
-          echo "prefix=${{ env.REGISTRY }}/${REPO_LC}" >> "$GITHUB_OUTPUT"
-          echo "Image commit: ${SHA}"
-
-      - name: Verify GCE-built images exist
-        run: |
-          PREFIX="${{ steps.image.outputs.prefix }}"
-          SHA="${{ steps.image.outputs.sha }}"
+          PREFIX="${{ env.REGISTRY }}/${REPO_LC}"
 
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
 
           MISSING=0
           for name in console schema-migrator web; do
-            IMAGE="${PREFIX}/${name}:${SHA}"
+            IMAGE="${PREFIX}/${name}:${IMAGE_TAG}"
             if docker manifest inspect "$IMAGE" >/dev/null 2>&1; then
               echo "✅ ${IMAGE}"
             else
@@ -95,8 +207,8 @@ jobs:
           done
 
           if [ "$MISSING" -ne 0 ]; then
-            echo "These images are produced by the Deploy to GCE workflow."
-            echo "Run that workflow for this commit first, or pass a commit_sha that it already built."
+            echo "These images are produced by the Build Images workflow."
+            echo "Build the commit first (push to main or dispatch Build Images), then retry."
             exit 1
           fi
 
@@ -125,7 +237,7 @@ jobs:
 
           if ! ssh-keygen -l -f ~/.ssh/shs_deploy_key >/dev/null 2>&1; then
             echo "❌ SHS_KEY did not decode to a valid SSH private key"
-            echo "Encode the key file with: base64 < key-file | tr -d '\\n'"
+            echo "Encode the key file with: base64 < key-file | tr -d '\n'"
             exit 1
           fi
 
@@ -140,7 +252,7 @@ jobs:
       - name: Add SHS host to known_hosts
         run: |
           echo "🔍 Adding SHS host to known_hosts..."
-          echo "Target host: ${SHS_HOST}:${SHS_PORT}"
+          echo "Target: ${SHS_HOST}:${SHS_PORT}"
 
           for attempt in 1 2 3; do
             if ssh-keyscan -p "${SHS_PORT}" -H -T 10 "${SHS_HOST}" >> ~/.ssh/known_hosts 2>/dev/null; then
@@ -185,22 +297,26 @@ jobs:
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_ACTOR: ${{ github.actor }}
-          COMMIT_SHA: ${{ steps.image.outputs.sha }}
+          GIT_REF: ${{ steps.resolve.outputs.git_ref }}
+          IMAGE_TAG: ${{ steps.resolve.outputs.image_tag }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          # Manual deploy of an existing image. Run schema sync so the
-          # database matches that image; deploy-remote.sh skips it only
-          # when SCHEMA_CHANGED=false.
+          # Manual deploy of an existing image — always run schema
+          # sync so the database matches that image (SHS DB is a
+          # restored copy that can lag GCE).
           SCHEMA_CHANGED: 'true'
-          SCHEMA_CHECK_REASON: reuse-gce-image
+          SCHEMA_CHECK_REASON: manual-dispatch
+          SKIP_CONSOLE: ${{ steps.console_flag.outputs.skip_console }}
         run: |
-          IMAGE_PREFIX="${{ steps.image.outputs.prefix }}"
+          IMAGE_PREFIX="${{ env.REGISTRY }}/$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
 
           echo "🚀 Starting deployment to self-hosted server..."
           echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-          echo "  Reusing GCE images for: ${COMMIT_SHA:0:12}"
+          echo "  Reusing built images tag: ${IMAGE_TAG}"
+          echo "  Compose/deploy files from: ${GIT_REF:0:12}"
           echo "  Target: ${SHS_USER}@${SHS_HOST}:${SHS_PORT}"
           echo "  Strategy: Pre-pull existing images → selective recreate"
-          echo "  Schema check: ${SCHEMA_CHANGED} (${SCHEMA_CHECK_REASON})"
+          echo "  Schema sync: always"
+          echo "  SKIP_CONSOLE: ${SKIP_CONSOLE}"
           echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
           SSH_OPTS="-o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=no -i ~/.ssh/shs_deploy_key -o IdentitiesOnly=yes"
@@ -210,14 +326,14 @@ jobs:
 
           echo "▶ Executing deploy script on SHS..."
           ssh -p "$SHS_PORT" $SSH_OPTS "$SHS_USER@$SHS_HOST" \
-            "GITHUB_REPOSITORY='$GITHUB_REPOSITORY' COMMIT_SHA='$COMMIT_SHA' GHCR_TOKEN='$GHCR_TOKEN' GH_ACTOR='$GH_ACTOR' IMAGE_PREFIX='$IMAGE_PREFIX' SCHEMA_CHANGED='$SCHEMA_CHANGED' bash /tmp/deploy-remote.sh"
+            "GITHUB_REPOSITORY='$GITHUB_REPOSITORY' COMMIT_SHA='$GIT_REF' GHCR_TOKEN='$GHCR_TOKEN' GH_ACTOR='$GH_ACTOR' IMAGE_PREFIX='$IMAGE_PREFIX' IMAGE_TAG='$IMAGE_TAG' SCHEMA_CHANGED='$SCHEMA_CHANGED' SKIP_CONSOLE='$SKIP_CONSOLE' bash /tmp/deploy-remote.sh"
 
       - name: Report deployment status
         if: always()
         run: |
           if [ "${{ job.status }}" = "success" ]; then
-            echo "✅ Deployment succeeded: ${{ steps.image.outputs.sha }}"
+            echo "✅ Deployment succeeded: ${{ steps.resolve.outputs.image_tag }}"
           else
-            echo "❌ Deployment failed: ${{ steps.image.outputs.sha }}"
+            echo "❌ Deployment failed: ${{ steps.resolve.outputs.image_tag }}"
             exit 1
           fi
