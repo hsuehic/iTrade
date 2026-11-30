@@ -18,6 +18,7 @@ import '../widgets/portfolio/asset_allocation_chart.dart';
 import '../widgets/portfolio/balance_history_chart.dart';
 import '../widgets/portfolio/pnl_bar_chart.dart';
 import '../widgets/portfolio/positions_list.dart';
+import '../widgets/portfolio/margin_adjust_sheet.dart';
 import '../widgets/portfolio/assets_list.dart';
 import '../widgets/portfolio/exchange_filter.dart';
 import '../widgets/copy_text.dart';
@@ -670,6 +671,37 @@ class _PortfolioScreenState extends State<PortfolioScreen>
                         : PositionsList(
                             positions: _positionsData.positions,
                             selectedExchange: _selectedExchange,
+                            onAdjustMargin:
+                                (position, isIncrease) =>
+                                    showMarginAdjustSheet(
+                                      context: context,
+                                      position: position,
+                                      isIncrease: isIncrease,
+                                      onSuccess: () {
+                                        ScaffoldMessenger.of(context)
+                                          ..hideCurrentSnackBar()
+                                          ..showSnackBar(
+                                            SnackBar(
+                                              content: CopyText(
+                                                isIncrease
+                                                    ? 'screen.portfolio.margin.increased'
+                                                    : 'screen.portfolio.margin.reduced',
+                                                fallback: isIncrease
+                                                    ? 'Margin increased successfully'
+                                                    : 'Margin reduced successfully',
+                                                style: const TextStyle(
+                                                  color: Colors.white,
+                                                ),
+                                              ),
+                                              behavior: SnackBarBehavior.floating,
+                                              duration: const Duration(
+                                                seconds: 2,
+                                              ),
+                                            ),
+                                          );
+                                        _refreshData();
+                                      },
+                                    ),
                           ),
                   ),
                 ),

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import '../../models/portfolio.dart';
+import '../../services/copy_service.dart';
 import '../copy_text.dart';
 
 /// Professional positions list widget with expandable details.
@@ -8,12 +9,14 @@ class PositionsList extends StatelessWidget {
   final List<Position> positions;
   final String? selectedExchange;
   final ValueChanged<Position>? onPositionTap;
+  final void Function(Position position, bool isIncrease)? onAdjustMargin;
 
   const PositionsList({
     super.key,
     required this.positions,
     this.selectedExchange,
     this.onPositionTap,
+    this.onAdjustMargin,
   });
 
   @override
@@ -175,6 +178,12 @@ class PositionsList extends StatelessWidget {
               return _PositionItem(
                 position: filteredPositions[index],
                 onTap: () => onPositionTap?.call(filteredPositions[index]),
+                onAdjustMargin: onAdjustMargin == null
+                    ? null
+                    : (isIncrease) => onAdjustMargin!(
+                          filteredPositions[index],
+                          isIncrease,
+                        ),
               );
             },
           ),
@@ -228,8 +237,9 @@ class PositionsList extends StatelessWidget {
 class _PositionItem extends StatelessWidget {
   final Position position;
   final VoidCallback? onTap;
+  final void Function(bool isIncrease)? onAdjustMargin;
 
-  const _PositionItem({required this.position, this.onTap});
+  const _PositionItem({required this.position, this.onTap, this.onAdjustMargin});
 
   @override
   Widget build(BuildContext context) {
@@ -405,8 +415,59 @@ class _PositionItem extends StatelessWidget {
                           fontFeatures: const [FontFeature.tabularFigures()],
                         ),
                       ),
+                      // Market value of the position
+                      SizedBox(width: 8.w),
+                      Flexible(
+                        child: CopyText(
+                          'widget.portfolio.positions_list.market_value',
+                          params: {
+                            'value':
+                                '\$${position.marketValue.toStringAsFixed(2)}',
+                          },
+                          fallback: '{{value}}',
+                          style: TextStyle(
+                            fontSize: 10.sp,
+                            color: isDark ? Colors.white54 : Colors.black54,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
                     ],
                   ),
+                  // Liquidation price (parity with web's liquidation-price
+                  // column; hidden when the exchange doesn't report one).
+                  if (position.liquidationPrice != null) ...[
+                    SizedBox(height: 2),
+                    Row(
+                      children: [
+                        CopyText(
+                          'widget.portfolio.positions_list.liquidation_price',
+                          fallback: 'Liq.',
+                          style: TextStyle(
+                            fontSize: 10.sp,
+                            color: isDark ? Colors.white38 : Colors.black38,
+                          ),
+                        ),
+                        SizedBox(width: 4.w),
+                        Flexible(
+                          child: CopyText(
+                            'widget.portfolio.positions_list.liquidation_price_value',
+                            params: {
+                              'price':
+                                  '\$${position.liquidationPrice!.toStringAsFixed(2)}',
+                            },
+                            fallback: '{{price}}',
+                            style: TextStyle(
+                              fontSize: 10.sp,
+                              fontWeight: FontWeight.w500,
+                              color: const Color(0xFFF59E0B),
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -470,6 +531,40 @@ class _PositionItem extends StatelessWidget {
                     fontFeatures: const [FontFeature.tabularFigures()],
                   ),
                 ),
+                // Increase / reduce isolated margin (parity with web
+                // positions-table actions column; hidden when the exchange
+                // doesn't support margin adjustment for this position).
+                if (position.canAdjustMargin && onAdjustMargin != null) ...[
+                  SizedBox(height: 6),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _MarginButton(
+                        icon: Icons.add_rounded,
+                        copyKey: 'widget.portfolio.positions_list.increase_margin',
+                        semanticCopyKey:
+                            'widget.portfolio.positions_list.increase_margin_for',
+                        semanticParams: {'symbol': position.displaySymbol},
+                        fallback: 'Increase Margin',
+                        semanticFallback:
+                            'Increase margin for ${position.displaySymbol}',
+                        onTap: () => onAdjustMargin!(true),
+                      ),
+                      SizedBox(width: 6),
+                      _MarginButton(
+                        icon: Icons.remove_rounded,
+                        copyKey: 'widget.portfolio.positions_list.reduce_margin',
+                        semanticCopyKey:
+                            'widget.portfolio.positions_list.reduce_margin_for',
+                        semanticParams: {'symbol': position.displaySymbol},
+                        fallback: 'Reduce Margin',
+                        semanticFallback:
+                            'Reduce margin for ${position.displaySymbol}',
+                        onTap: () => onAdjustMargin!(false),
+                      ),
+                    ],
+                  ),
+                ],
               ],
             ),
           ],
@@ -488,5 +583,67 @@ class _PositionItem extends StatelessWidget {
     } else {
       return quantity.toStringAsFixed(6);
     }
+  }
+}
+
+/// Small icon-only button for the increase/reduce margin actions
+/// (parity with web's icon-only actions column).
+class _MarginButton extends StatelessWidget {
+  final IconData icon;
+  final String copyKey;
+  final String semanticCopyKey;
+  final Map<String, String> semanticParams;
+  final String fallback;
+  final String semanticFallback;
+  final VoidCallback onTap;
+
+  const _MarginButton({
+    required this.icon,
+    required this.copyKey,
+    required this.semanticCopyKey,
+    required this.semanticParams,
+    required this.fallback,
+    required this.semanticFallback,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final copy = CopyService.instance;
+
+    final tooltip = copy.t(copyKey, fallback: fallback);
+    final semanticLabel = copy.t(
+      semanticCopyKey,
+      params: semanticParams,
+      fallback: semanticFallback,
+    );
+
+    return Tooltip(
+      message: tooltip,
+      child: Semantics(
+        label: semanticLabel,
+        button: true,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(8),
+          child: Container(
+            padding: const EdgeInsets.all(4),
+            decoration: BoxDecoration(
+              color: isDark
+                  ? Colors.white.withValues(alpha: 0.06)
+                  : Colors.black.withValues(alpha: 0.04),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Icon(
+              icon,
+              size: 14.w,
+              color: isDark ? Colors.white70 : Colors.black54,
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }

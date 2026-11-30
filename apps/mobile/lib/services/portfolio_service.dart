@@ -237,6 +237,61 @@ class PortfolioService {
     }
   }
 
+  /// Fetch margin limits (max addable / max reducible / current margin)
+  /// for a single position. Mirrors web's GET
+  /// /api/portfolio/positions/[id]/margin.
+  Future<PositionMarginLimits> fetchPositionMarginLimits(String positionId) async {
+    try {
+      final response = await ApiClient.instance.getJson<Map<String, dynamic>>(
+        '/api/portfolio/positions/$positionId/margin',
+      );
+
+      if (response.data == null) {
+        throw Exception('No data received from margin limits API');
+      }
+
+      return PositionMarginLimits.fromJson(response.data!);
+    } catch (e, stackTrace) {
+      _logger.e(
+        'Failed to fetch position margin limits',
+        error: e,
+        stackTrace: stackTrace,
+      );
+      rethrow;
+    }
+  }
+
+  /// Adjust (increase or reduce) the isolated margin of a position.
+  /// Mirrors web's POST /api/portfolio/positions/[id]/margin.
+  Future<Map<String, dynamic>> adjustPositionMargin({
+    required String positionId,
+    required String type, // 'add' | 'reduce'
+    required String amount,
+  }) async {
+    try {
+      final response = await ApiClient.instance.postJson<Map<String, dynamic>>(
+        '/api/portfolio/positions/$positionId/margin',
+        data: {
+          'type': type,
+          'amount': amount,
+        },
+      );
+
+      if (response.data == null) {
+        throw Exception('No data received from margin adjust API');
+      }
+
+      return response.data!;
+    } catch (e, stackTrace) {
+      _logger.e(
+        'Failed to adjust position margin',
+        error: e,
+        stackTrace: stackTrace,
+      );
+      rethrow;
+    }
+  }
+
   /// Start auto-refresh (every 30 seconds)
   void startAutoRefresh({
     Duration interval = const Duration(seconds: 30),

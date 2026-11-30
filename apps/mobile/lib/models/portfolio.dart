@@ -203,6 +203,13 @@ class Position {
   final DateTime? timestamp;
   final DateTime? createdAt;
   final DateTime? updatedAt;
+  // Null when the exchange doesn't report a liquidation price for this position.
+  final double? liquidationPrice;
+  // Null when the exchange doesn't report a margin mode.
+  final String? marginMode; // 'isolated' | 'cross'
+  // Whether the increase/reduce margin actions should be shown for this
+  // position (server-computed: isolated margin + supported exchange).
+  final bool canAdjustMargin;
 
   Position({
     required this.id,
@@ -219,6 +226,9 @@ class Position {
     this.timestamp,
     this.createdAt,
     this.updatedAt,
+    this.liquidationPrice,
+    this.marginMode,
+    this.canAdjustMargin = false,
   });
 
   factory Position.fromJson(Map<String, dynamic> json) {
@@ -237,6 +247,10 @@ class Position {
       timestamp: json['timestamp'] != null ? DateTime.tryParse(json['timestamp']) : null,
       createdAt: json['createdAt'] != null ? DateTime.tryParse(json['createdAt']) : null,
       updatedAt: json['updatedAt'] != null ? DateTime.tryParse(json['updatedAt']) : null,
+      liquidationPrice:
+          double.tryParse(json['liquidationPrice']?.toString() ?? ''),
+      marginMode: json['marginMode'] as String?,
+      canAdjustMargin: json['canAdjustMargin'] == true,
     );
   }
 
@@ -318,6 +332,33 @@ class Position {
         baseCurrency,
         exchangeId: exchange,
       );
+}
+
+/// Margin adjustment limits for a single position
+/// (GET /api/portfolio/positions/[id]/margin).
+class PositionMarginLimits {
+  final double maxAdd;
+  final double maxReduce;
+  // Null when the exchange doesn't report the current isolated margin.
+  final double? currentMargin;
+  // Margin asset, e.g. 'USDT'.
+  final String marginAsset;
+
+  PositionMarginLimits({
+    required this.maxAdd,
+    required this.maxReduce,
+    this.currentMargin,
+    required this.marginAsset,
+  });
+
+  factory PositionMarginLimits.fromJson(Map<String, dynamic> json) {
+    return PositionMarginLimits(
+      maxAdd: double.tryParse(json['maxAdd']?.toString() ?? '0') ?? 0,
+      maxReduce: double.tryParse(json['maxReduce']?.toString() ?? '0') ?? 0,
+      currentMargin: double.tryParse(json['currentMargin']?.toString() ?? ''),
+      marginAsset: json['marginAsset'] ?? 'USDT',
+    );
+  }
 }
 
 /// Positions summary
