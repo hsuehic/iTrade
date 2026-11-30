@@ -11,6 +11,17 @@ import { OrderSide, OrderStatus, OrderType, TradeMode } from '@itrade/core';
 
 const VALID_ORDER_STATUSES = Object.values(OrderStatus) as string[];
 
+// 'OPEN' is a pseudo-status (NOT an OrderStatus enum value): it is translated
+// by OrderRepository.findAll into `status IN (NEW, PARTIALLY_FILLED)`.
+// Internal callers (TradingEngine, console order-tracker) pass it via the
+// dataManager directly; the mobile orders screen sends it over HTTP
+// (`status=OPEN`), so the strict enum validation here must accept it too.
+const OPEN_PSEUDO_STATUS = 'OPEN';
+
+// The full set the HTTP layer accepts (enum values + pseudo-status), used for
+// both validation and the 400 error message so they can never drift apart.
+const HTTP_ACCEPTED_STATUSES = [...VALID_ORDER_STATUSES, OPEN_PSEUDO_STATUS];
+
 const splitCompactSymbol = (symbol: string, quotes: readonly string[]) => {
   const sortedQuotes = [...quotes].sort((a, b) => b.length - a.length);
   for (const quote of sortedQuotes) {
@@ -216,13 +227,16 @@ export async function GET(request: NextRequest) {
     if (symbol) filters.symbol = symbol;
     if (exchange) filters.exchange = exchange;
     if (status) {
-      if (!VALID_ORDER_STATUSES.includes(status.toUpperCase())) {
+      const normalizedStatus = status.toUpperCase();
+      if (!HTTP_ACCEPTED_STATUSES.includes(normalizedStatus)) {
         return NextResponse.json(
-          { error: `Invalid status. Valid values: ${VALID_ORDER_STATUSES.join(', ')}` },
+          {
+            error: `Invalid status. Valid values: ${HTTP_ACCEPTED_STATUSES.join(', ')}`,
+          },
           { status: 400 },
         );
       }
-      filters.status = status.toUpperCase();
+      filters.status = normalizedStatus;
     }
     if (side) filters.side = side;
     if (type) filters.type = type;

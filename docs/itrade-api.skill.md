@@ -89,7 +89,7 @@ Returns open positions with unrealised P&L.
 GET /api/orders
 ```
 
-Query params: `status` (`NEW`|`PARTIALLY_FILLED`|`FILLED`|`CANCELED`|`REJECTED`|`EXPIRED`), `symbol`, `exchange`, `side`, `type`, `startDate`, `endDate`, `page`, `pageSize`, `sortBy`, `sortOrder`, `search`. Status values are case-insensitive.
+Query params: `status` (`NEW`|`PARTIALLY_FILLED`|`FILLED`|`CANCELED`|`REJECTED`|`EXPIRED`, plus pseudo-status `OPEN` = NEW + PARTIALLY_FILLED), `symbol`, `exchange`, `side`, `type`, `startDate`, `endDate`, `page`, `pageSize`, `sortBy`, `sortOrder`, `search`. Status values are case-insensitive.
 
 ```
 GET /api/orders/:id
