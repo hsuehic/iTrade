@@ -36,6 +36,11 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
   String _query = '';
   Tag _currentFilter = Tag(name: 'All', value: 'all');
 
+  // Debounce for the search box: fire one request per keystroke-burst instead
+  // of one per character (parity with web's 400ms useDebouncedValue).
+  Timer? _searchDebounce;
+  static const Duration _searchDebounceDuration = Duration(milliseconds: 400);
+
   // Pagination state
   int _currentPage = 1;
   static const int _pageSize = 20;
@@ -43,6 +48,12 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
   bool _hasMore = false;
   bool _isMoreLoading = false;
   ScrollController? _scrollController;
+
+  // Monotonic request epoch: bumped on every _loadOrders call. A response
+  // from an older epoch (e.g. a _loadMore still in flight when the user
+  // changed the search keyword) is discarded instead of appended, so stale
+  // rows / stale totals can never leak into the current result set.
+  int _requestEpoch = 0;
 
   @override
   void initState() {
@@ -54,6 +65,7 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
 
   @override
   void dispose() {
+    _searchDebounce?.cancel();
     _scrollController?.removeListener(_onScroll);
     _scrollController?.dispose();
     super.dispose();
@@ -71,6 +83,8 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
 
   Future<void> _loadOrders({bool refresh = true}) async {
     if (!mounted) return;
+
+    final epoch = ++_requestEpoch;
 
     if (refresh) {
       setState(() {
@@ -113,12 +127,19 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
         page: _currentPage,
         pageSize: _pageSize,
         status: statusFilter,
-        symbol: _query.isNotEmpty ? _query : null,
+        // Server-side fuzzy search (ILIKE across symbol / id / clientOrderId /
+        // strategy name) — NOT the `symbol` param, which is an exact match
+        // and would return nothing for a lowercase partial keyword.
+        search: _query.isNotEmpty ? _query : null,
         sortBy: sortBy,
         sortOrder: _sortAscending ? 'ASC' : 'DESC',
       );
 
       if (!mounted) return;
+      // Stale response (a newer request started while this one was in
+      // flight) — drop it entirely: appending old-query rows into the
+      // new list or overwriting the fresh total would corrupt the view.
+      if (epoch != _requestEpoch) return;
 
       if (paginated != null) {
         setState(() {
@@ -135,8 +156,14 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
     } finally {
       if (mounted) {
         setState(() {
-          _isLoading = false;
-          _isMoreLoading = false;
+          if (epoch == _requestEpoch) {
+            _isLoading = false;
+            _isMoreLoading = false;
+          } else if (!refresh) {
+            // A newer request already took over the loading flags; only the
+            // stale load-more flag belongs to this epoch.
+            _isMoreLoading = false;
+          }
         });
       }
     }
@@ -430,18 +457,12 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
   }
 
   List<Order> _getFilteredOrders(List<Order> orders) {
-    final query = _query.trim().toLowerCase();
+    // Keyword search and status filtering are BOTH server-side now
+    // (`search` + `status` params). The old client-side query check only
+    // looked at displaySymbol/symbol/side/status/type, silently dropping
+    // rows the server legitimately matched by order id, clientOrderId, or
+    // strategy name — so it must not re-filter the server's result set.
     return orders.where((order) {
-      final matchesQuery =
-          query.isEmpty ||
-          order.displaySymbol.toLowerCase().contains(query) ||
-          order.symbol.toLowerCase().contains(query) ||
-          order.side.toLowerCase().contains(query) ||
-          order.status.toLowerCase().contains(query) ||
-          order.type.toLowerCase().contains(query);
-
-      if (!matchesQuery) return false;
-
       switch (_currentFilter.value) {
         case 'open':
           return _isOrderOpen(order);
@@ -679,7 +700,9 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
     final lowerQuery = query.trim().toLowerCase();
     if (_query != lowerQuery) {
       setState(() => _query = lowerQuery);
-      _loadOrders();
+      // Debounced: wait for a pause in typing before hitting the server.
+      _searchDebounce?.cancel();
+      _searchDebounce = Timer(_searchDebounceDuration, _loadOrders);
     }
   }
 

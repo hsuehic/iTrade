@@ -82,6 +82,7 @@ class OrderService {
   Future<PaginatedOrders?> getPaginatedOrders({
     int? strategyId,
     String? symbol,
+    String? search,
     String? exchange,
     String? status,
     String? side,
@@ -97,6 +98,7 @@ class OrderService {
       final Map<String, dynamic> queryParams = {};
       if (strategyId != null) queryParams['strategyId'] = strategyId;
       if (symbol != null) queryParams['symbol'] = symbol;
+      if (search != null) queryParams['search'] = search;
       if (exchange != null && exchange != 'all')
         queryParams['exchange'] = exchange;
       if (status != null) queryParams['status'] = status;
