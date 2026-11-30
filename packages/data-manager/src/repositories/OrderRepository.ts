@@ -130,7 +130,11 @@ export class OrderRepository {
     }
 
     if (filters?.search) {
-      const searchTerm = `%${filters.search}%`;
+      // Escape LIKE wildcards in user input so a literal % or _ in the
+      // keyword is matched literally instead of acting as a wildcard
+      // (e.g. searching "%" would otherwise match every row).
+      const escapedSearch = filters.search.replace(/[\\%_]/g, (c) => `\\${c}`);
+      const searchTerm = `%${escapedSearch}%`;
       query.andWhere(
         new Brackets((qb) => {
           qb.where('order.symbol ILIKE :search', { search: searchTerm })
