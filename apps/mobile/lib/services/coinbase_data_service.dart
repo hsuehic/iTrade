@@ -4,20 +4,17 @@ import '../models/market_ticker.dart';
 import 'okx_data_service.dart';
 
 class CoinbaseDataService {
-  static const List<String> _baseUrls = [
-    'https://api.coinbase.com',
-    'https://itrade.ihsueh.com/rest/coinbase',
-  ];
+  static const String _baseUrl = 'https://api.coinbase.com';
   static const Duration _cacheTtl = Duration(seconds: 30);
   static const int _maxProducts = 80;
   static const int _batchSize = 10;
-  static const int _maxRetriesPerBase = 2;
+  static const int _maxRetries = 2;
 
-  late final List<Dio> _dioClients;
+  late final Dio _dioClient;
   final Map<String, _CacheEntry> _cache = {};
 
   CoinbaseDataService() {
-    _dioClients = _baseUrls.map(_buildDio).toList();
+    _dioClient = _buildDio(_baseUrl);
   }
 
   Future<List<MarketTicker>> getTickers({
@@ -66,7 +63,7 @@ class CoinbaseDataService {
   }
 
   Future<List<_CoinbaseProduct>> _fetchProducts() async {
-    final response = await _requestWithFallback<Map<String, dynamic>>(
+    final response = await _requestWithRetry<Map<String, dynamic>>(
       (dio) => dio.get<Map<String, dynamic>>(
         '/api/v3/brokerage/products',
         queryParameters: {'limit': _maxProducts.toString()},
@@ -89,7 +86,7 @@ class CoinbaseDataService {
       final batch = productIds.skip(i).take(_batchSize).toList();
       final responses = await Future.wait(
         batch.map(
-          (id) => _requestWithFallback<Map<String, dynamic>>(
+          (id) => _requestWithRetry<Map<String, dynamic>>(
             (dio) => dio.get<Map<String, dynamic>>(
               '/api/v3/brokerage/products/$id/ticker',
             ),
@@ -145,7 +142,7 @@ class CoinbaseDataService {
   }
 
   Future<Map<String, dynamic>> getTickerDetails(String productId) async {
-    final response = await _requestWithFallback<Map<String, dynamic>>(
+    final response = await _requestWithRetry<Map<String, dynamic>>(
       (dio) => dio.get<Map<String, dynamic>>(
         '/api/v3/brokerage/products/$productId/ticker',
       ),
@@ -154,7 +151,7 @@ class CoinbaseDataService {
   }
 
   Future<OKXOrderBook> getOrderBook(String productId, {int level = 2}) async {
-    final response = await _requestWithFallback<Map<String, dynamic>>(
+    final response = await _requestWithRetry<Map<String, dynamic>>(
       (dio) => dio.get<Map<String, dynamic>>(
         '/api/v3/brokerage/product_book',
         queryParameters: {'product_id': productId, 'level': level.toString()},
@@ -198,7 +195,7 @@ class CoinbaseDataService {
     String productId, {
     int limit = 50,
   }) async {
-    final response = await _requestWithFallback<Map<String, dynamic>>(
+    final response = await _requestWithRetry<Map<String, dynamic>>(
       (dio) => dio.get<Map<String, dynamic>>(
         '/api/v3/brokerage/products/$productId/trades',
         queryParameters: {'limit': limit.toString()},
@@ -229,7 +226,7 @@ class CoinbaseDataService {
     required int granularity,
     int limit = 30,
   }) async {
-    final response = await _requestWithFallback<Map<String, dynamic>>(
+    final response = await _requestWithRetry<Map<String, dynamic>>(
       (dio) => dio.get<Map<String, dynamic>>(
         '/api/v3/brokerage/products/$productId/candles',
         queryParameters: {
@@ -280,32 +277,23 @@ class CoinbaseDataService {
     );
   }
 
-  Future<Response<T>> _requestWithFallback<T>(
+  Future<Response<T>> _requestWithRetry<T>(
     Future<Response<T>> Function(Dio dio) request,
   ) async {
     DioException? lastDioError;
-    Object? lastError;
-    for (final dio in _dioClients) {
-      for (var attempt = 0; attempt < _maxRetriesPerBase; attempt += 1) {
-        try {
-          return await request(dio);
-        } on DioException catch (error) {
-          if (!_shouldRetry(error)) {
-            rethrow;
-          }
-          lastDioError = error;
-          await _delayForRetry(attempt);
-        } catch (error) {
-          lastError = error;
-          break;
+    for (var attempt = 0; attempt < _maxRetries; attempt += 1) {
+      try {
+        return await request(_dioClient);
+      } on DioException catch (error) {
+        if (!_shouldRetry(error)) {
+          rethrow;
         }
+        lastDioError = error;
+        await _delayForRetry(attempt);
       }
     }
     if (lastDioError != null) {
       throw lastDioError;
-    }
-    if (lastError != null) {
-      throw lastError;
     }
     throw Exception('Coinbase request failed.');
   }
