@@ -6,15 +6,9 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 import 'okx_data_service.dart';
 
 class BinanceWsService {
-  static const List<String> _spotBaseUrls = [
-    'wss://stream.binance.com:9443/ws',
-    'wss://itrade.ihsueh.com/ws/binance/spot/ws',
-  ];
-  static const List<String> _perpBaseUrls = [
-    'wss://fstream.binance.com/market/ws',
-    'wss://itrade.ihsueh.com/ws/binance/perp/market/ws',
-  ];
-  static const int _maxRetriesPerBase = 2;
+  static const String _spotBaseUrl = 'wss://stream.binance.com:9443/ws';
+  static const String _perpBaseUrl = 'wss://fstream.binance.com/market/ws';
+  static const int _maxRetries = 2;
 
   WebSocketChannel? _tickerChannel;
   WebSocketChannel? _orderBookChannel;
@@ -37,8 +31,8 @@ class BinanceWsService {
   }) async {
     await disconnect();
     final normalized = symbol.toLowerCase();
-    final baseUrls = isSwap ? _perpBaseUrls : _spotBaseUrls;
-    await _connectWithFallback(baseUrls, normalized, symbol);
+    final baseUrl = isSwap ? _perpBaseUrl : _spotBaseUrl;
+    await _connectWithRetry(baseUrl, normalized, symbol);
   }
 
   void _handleTicker(dynamic message) {
@@ -119,22 +113,20 @@ class BinanceWsService {
     _tradeController.close();
   }
 
-  Future<void> _connectWithFallback(
-    List<String> baseUrls,
+  Future<void> _connectWithRetry(
+    String baseUrl,
     String normalizedSymbol,
     String displaySymbol,
   ) async {
     Object? lastError;
-    for (final baseUrl in baseUrls) {
-      for (var attempt = 0; attempt < _maxRetriesPerBase; attempt += 1) {
-        try {
-          await _openChannels(baseUrl, normalizedSymbol, displaySymbol);
-          return;
-        } catch (error) {
-          lastError = error;
-          await _delayForRetry(attempt);
-          await disconnect();
-        }
+    for (var attempt = 0; attempt < _maxRetries; attempt += 1) {
+      try {
+        await _openChannels(baseUrl, normalizedSymbol, displaySymbol);
+        return;
+      } catch (error) {
+        lastError = error;
+        await _delayForRetry(attempt);
+        await disconnect();
       }
     }
     throw Exception(

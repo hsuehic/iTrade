@@ -4,25 +4,19 @@ import '../models/market_ticker.dart';
 import 'okx_data_service.dart';
 
 class BinanceDataService {
-  static const List<String> _spotBaseUrls = [
-    'https://api.binance.com',
-    'https://itrade.ihsueh.com/rest/binance/spot',
-  ];
-  static const List<String> _futuresBaseUrls = [
-    'https://fapi.binance.com',
-    'https://itrade.ihsueh.com/rest/binance/perp',
-  ];
+  static const String _spotBaseUrl = 'https://api.binance.com';
+  static const String _futuresBaseUrl = 'https://fapi.binance.com';
   static const Duration _cacheTtl = Duration(seconds: 30);
-  static const int _maxRetriesPerBase = 2;
+  static const int _maxRetries = 2;
 
-  late final List<Dio> _spotDioList;
-  late final List<Dio> _futuresDioList;
+  late final Dio _spotDio;
+  late final Dio _futuresDio;
   final Map<String, _CacheEntry> _cache = {};
   final Map<String, _PrecisionCacheEntry> _precisionCache = {};
 
   BinanceDataService() {
-    _spotDioList = _spotBaseUrls.map(_buildDio).toList();
-    _futuresDioList = _futuresBaseUrls.map(_buildDio).toList();
+    _spotDio = _buildDio(_spotBaseUrl);
+    _futuresDio = _buildDio(_futuresBaseUrl);
   }
 
   Future<List<MarketTicker>> getTickers({
@@ -37,12 +31,12 @@ class BinanceDataService {
       return cached.items;
     }
 
-    final dioList = isSwap ? _futuresDioList : _spotDioList;
+    final dio = isSwap ? _futuresDio : _spotDio;
     final path = isSwap ? '/fapi/v1/ticker/24hr' : '/api/v3/ticker/24hr';
     List<dynamic>? data;
     try {
-      final response = await _requestWithFallback<List<dynamic>>(
-        dioList,
+      final response = await _requestWithRetry<List<dynamic>>(
+        dio,
         (dio) => dio.get<List<dynamic>>(path),
       );
       data = response.data;
@@ -117,10 +111,10 @@ class BinanceDataService {
       return cached.precision;
     }
 
-    final dioList = isSwap ? _futuresDioList : _spotDioList;
+    final dio = isSwap ? _futuresDio : _spotDio;
     final path = isSwap ? '/fapi/v1/exchangeInfo' : '/api/v3/exchangeInfo';
-    final response = await _requestWithFallback<Map<String, dynamic>>(
-      dioList,
+    final response = await _requestWithRetry<Map<String, dynamic>>(
+      dio,
       (dio) => dio.get<Map<String, dynamic>>(
         path,
         queryParameters: {'symbol': symbol.toUpperCase()},
@@ -172,10 +166,10 @@ class BinanceDataService {
     required String symbol,
     required bool isSwap,
   }) async {
-    final dioList = isSwap ? _futuresDioList : _spotDioList;
+    final dio = isSwap ? _futuresDio : _spotDio;
     final path = isSwap ? '/fapi/v1/ticker/24hr' : '/api/v3/ticker/24hr';
-    final response = await _requestWithFallback<Map<String, dynamic>>(
-      dioList,
+    final response = await _requestWithRetry<Map<String, dynamic>>(
+      dio,
       (dio) => dio.get<Map<String, dynamic>>(
         path,
         queryParameters: {'symbol': symbol.toUpperCase()},
@@ -189,10 +183,10 @@ class BinanceDataService {
     required bool isSwap,
     int limit = 5,
   }) async {
-    final dioList = isSwap ? _futuresDioList : _spotDioList;
+    final dio = isSwap ? _futuresDio : _spotDio;
     final path = isSwap ? '/fapi/v1/depth' : '/api/v3/depth';
-    final response = await _requestWithFallback<Map<String, dynamic>>(
-      dioList,
+    final response = await _requestWithRetry<Map<String, dynamic>>(
+      dio,
       (dio) => dio.get<Map<String, dynamic>>(
         path,
         queryParameters: {
@@ -223,10 +217,10 @@ class BinanceDataService {
     required bool isSwap,
     int limit = 50,
   }) async {
-    final dioList = isSwap ? _futuresDioList : _spotDioList;
+    final dio = isSwap ? _futuresDio : _spotDio;
     final path = isSwap ? '/fapi/v1/trades' : '/api/v3/trades';
-    final response = await _requestWithFallback<List<dynamic>>(
-      dioList,
+    final response = await _requestWithRetry<List<dynamic>>(
+      dio,
       (dio) => dio.get<List<dynamic>>(
         path,
         queryParameters: {
@@ -260,10 +254,10 @@ class BinanceDataService {
     required String interval,
     int limit = 30,
   }) async {
-    final dioList = isSwap ? _futuresDioList : _spotDioList;
+    final dio = isSwap ? _futuresDio : _spotDio;
     final path = isSwap ? '/fapi/v1/klines' : '/api/v3/klines';
-    final response = await _requestWithFallback<List<dynamic>>(
-      dioList,
+    final response = await _requestWithRetry<List<dynamic>>(
+      dio,
       (dio) => dio.get<List<dynamic>>(
         path,
         queryParameters: {
@@ -323,38 +317,23 @@ class BinanceDataService {
     );
   }
 
-  Future<Response<T>> _requestWithFallback<T>(
-    List<Dio> clients,
+  Future<Response<T>> _requestWithRetry<T>(
+    Dio client,
     Future<Response<T>> Function(Dio dio) request,
   ) async {
     DioException? lastDioError;
-    Object? lastError;
-    for (final dio in clients) {
-      for (var attempt = 0; attempt < _maxRetriesPerBase; attempt += 1) {
-        try {
-          return await request(dio);
-        } on DioException catch (error) {
-          if (!_shouldRetry(error)) {
-            // Non-retryable error (e.g. 4xx) — don't retry on this client,
-            // but still fall through to the next base URL.
-            lastDioError = error;
-            break;
-          }
-          lastDioError = error;
-          await _delayForRetry(attempt);
-        } catch (error) {
-          lastError = error;
-          break;
+    for (var attempt = 0; attempt < _maxRetries; attempt += 1) {
+      try {
+        return await request(client);
+      } on DioException catch (error) {
+        if (!_shouldRetry(error)) {
+          rethrow;
         }
+        lastDioError = error;
+        await _delayForRetry(attempt);
       }
     }
-    if (lastDioError != null) {
-      throw lastDioError;
-    }
-    if (lastError != null) {
-      throw lastError;
-    }
-    throw Exception('Binance request failed.');
+    throw lastDioError ?? Exception('Binance request failed.');
   }
 
   bool _shouldRetry(DioException error) {

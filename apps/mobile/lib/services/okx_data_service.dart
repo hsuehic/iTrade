@@ -199,24 +199,12 @@ class OKXTrade {
 }
 
 class OKXDataService {
-  static const List<String> _restBaseUrls = [
-    'https://www.okx.com/api/v5',
-    'https://itrade.ihsueh.com/rest/okx/api/v5',
-  ];
-  static const List<String> publicWsUrls = [
-    'wss://ws.okx.com:8443/ws/v5/public',
-    'wss://itrade.ihsueh.com/ws/okx/ws/v5/public',
-  ];
-  static const List<String> businessWsUrls = [
-    'wss://ws.okx.com:8443/ws/v5/business',
-    'wss://itrade.ihsueh.com/ws/okx/ws/v5/business',
-  ];
-  static const int _maxRetriesPerBase = 2;
+  static const String _restBaseUrl = 'https://www.okx.com/api/v5';
+  static const String publicWsUrl = 'wss://ws.okx.com:8443/ws/v5/public';
+  static const String businessWsUrl = 'wss://ws.okx.com:8443/ws/v5/business';
+  static const int _maxRetries = 2;
 
-  int _currentPublicWsUrlIndex = 0;
-  int _currentBusinessWsUrlIndex = 0;
-
-  late final List<Dio> _dioClients;
+  late final Dio _dioClient;
   WebSocketChannel? _publicWsChannel; // For tickers, order book, trades
   WebSocketChannel? _businessWsChannel; // For candlestick data
   final StreamController<List<OKXKline>> _klineController =
@@ -257,7 +245,7 @@ class OKXDataService {
   Stream<OKXTrade> get tradeStream => _tradeController.stream;
 
   OKXDataService() {
-    _dioClients = _restBaseUrls.map(_buildDio).toList();
+    _dioClient = _buildDio(_restBaseUrl);
   }
 
   /// Get instrument information including tick size and precision
@@ -272,7 +260,7 @@ class OKXDataService {
     }
 
     try {
-      final response = await _requestWithFallback<Map<String, dynamic>>(
+      final response = await _requestWithRetry<Map<String, dynamic>>(
         (dio) => dio.get(
           '/public/instruments',
           queryParameters: {'instType': instType, 'instId': symbol},
@@ -317,7 +305,7 @@ class OKXDataService {
     String? before,
   }) async {
     try {
-      final response = await _requestWithFallback<Map<String, dynamic>>(
+      final response = await _requestWithRetry<Map<String, dynamic>>(
         (dio) => dio.get(
           '/market/history-candles',
           queryParameters: {
@@ -350,7 +338,7 @@ class OKXDataService {
   /// Get current ticker information
   Future<OKXTicker> getTicker(String symbol) async {
     try {
-      final response = await _requestWithFallback<Map<String, dynamic>>(
+      final response = await _requestWithRetry<Map<String, dynamic>>(
         (dio) => dio.get(
           '/market/ticker',
           queryParameters: {'instId': symbol},
@@ -375,7 +363,7 @@ class OKXDataService {
 
   Future<List<OKXTicker>> getTickers(String instType) async {
     try {
-      final response = await _requestWithFallback<Map<String, dynamic>>(
+      final response = await _requestWithRetry<Map<String, dynamic>>(
         (dio) => dio.get(
           '/market/tickers',
           queryParameters: {'instType': instType},
@@ -404,7 +392,7 @@ class OKXDataService {
   /// Get order book data
   Future<OKXOrderBook> getOrderBook(String symbol, {int sz = 5}) async {
     try {
-      final response = await _requestWithFallback<Map<String, dynamic>>(
+      final response = await _requestWithRetry<Map<String, dynamic>>(
         (dio) => dio.get(
           '/market/books',
           queryParameters: {'instId': symbol, 'sz': sz.toString()},
@@ -433,7 +421,7 @@ class OKXDataService {
     int limit = 100,
   }) async {
     try {
-      final response = await _requestWithFallback<Map<String, dynamic>>(
+      final response = await _requestWithRetry<Map<String, dynamic>>(
         (dio) => dio.get(
           '/market/trades',
           queryParameters: {'instId': symbol, 'limit': limit.toString()},
@@ -576,11 +564,9 @@ class OKXDataService {
     String timeframe,
   ) async {
     try {
-      final currentUrl = businessWsUrls[_currentBusinessWsUrlIndex];
-
       // Create WebSocket connection
       _businessWsChannel = WebSocketChannel.connect(
-        Uri.parse(currentUrl),
+        Uri.parse(businessWsUrl),
         protocols: [],
       );
 
@@ -614,11 +600,9 @@ class OKXDataService {
   /// Connect to Public WebSocket (for tickers, order book, trades)
   Future<void> _connectPublicWebSocket(String symbol) async {
     try {
-      final currentUrl = publicWsUrls[_currentPublicWsUrlIndex];
-
       // Create WebSocket connection
       _publicWsChannel = WebSocketChannel.connect(
-        Uri.parse(currentUrl),
+        Uri.parse(publicWsUrl),
         protocols: [],
       );
 
@@ -889,14 +873,6 @@ class OKXDataService {
     if (_currentSymbol != null && _currentTimeframe != null) {
       _reconnectTimer?.cancel();
 
-      // Try next WebSocket URLs after 3 failed attempts
-      if (_reconnectAttempts > 0 && _reconnectAttempts % 3 == 0) {
-        _currentPublicWsUrlIndex =
-            (_currentPublicWsUrlIndex + 1) % publicWsUrls.length;
-        _currentBusinessWsUrlIndex =
-            (_currentBusinessWsUrlIndex + 1) % businessWsUrls.length;
-      }
-
       // Exponential backoff: 1s, 2s, 4s, 8s, 16s, 32s, max 60s
       final delaySeconds = (1 << _reconnectAttempts).clamp(1, 60);
       _reconnectAttempts++;
@@ -1006,8 +982,6 @@ class OKXDataService {
   Future<void> retryConnection() async {
     if (_currentSymbol != null && _currentTimeframe != null) {
       _reconnectAttempts = 0; // Reset attempts for manual retry
-      _currentPublicWsUrlIndex = 0; // Start with first URL
-      _currentBusinessWsUrlIndex = 0; // Start with first URL
       _stopFallbackMode(); // Stop fallback mode
       await connectWebSocket(_currentSymbol!, timeframe: _currentTimeframe!);
     }
@@ -1038,32 +1012,23 @@ class OKXDataService {
     );
   }
 
-  Future<Response<T>> _requestWithFallback<T>(
+  Future<Response<T>> _requestWithRetry<T>(
     Future<Response<T>> Function(Dio dio) request,
   ) async {
     DioException? lastDioError;
-    Object? lastError;
-    for (final dio in _dioClients) {
-      for (var attempt = 0; attempt < _maxRetriesPerBase; attempt += 1) {
-        try {
-          return await request(dio);
-        } on DioException catch (error) {
-          if (!_shouldRetry(error)) {
-            rethrow;
-          }
-          lastDioError = error;
-          await _delayForRetry(attempt);
-        } catch (error) {
-          lastError = error;
-          break;
+    for (var attempt = 0; attempt < _maxRetries; attempt += 1) {
+      try {
+        return await request(_dioClient);
+      } on DioException catch (error) {
+        if (!_shouldRetry(error)) {
+          rethrow;
         }
+        lastDioError = error;
+        await _delayForRetry(attempt);
       }
     }
     if (lastDioError != null) {
       throw lastDioError;
-    }
-    if (lastError != null) {
-      throw lastError;
     }
     throw Exception('OKX request failed.');
   }
