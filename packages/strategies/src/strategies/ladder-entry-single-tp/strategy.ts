@@ -360,6 +360,58 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
   private _reinitEntry0Floor: Decimal | null = null;
 
   /**
+   * Reference price (the live bid0 snapshot) whose rebuild the reset GUARD
+   * approved, carried across the cancel -> engine-reinit gap for the same
+   * reason as `_reinitEntry0Floor` (a snapshot TOCTOU: the guard decides on
+   * the last *pushed* bid0, the reinit re-anchors from a fresh REST fetch
+   * ~1-2s later).
+   *
+   * Production bug this closes (strategy 783 "2026-11-WLD-L-12", WLD/USDC,
+   * 2026-12-01): entry0 rested at venue 0.2477; the guard saw WS bid0=0.2499
+   * -> computed 0.24777... -> tick-rounds to 0.2478 > 0.2477 -> approved the
+   * reset; the reinit's REST fetch caught bid0=0.2498 -> recomputed
+   * 0.24768... -> tick-rounds back to the IDENTICAL 0.2477. The re-placement
+   * re-listed the same price the cancel just removed — pure churn (1-2s
+   * no-order window + a duplicate "Order Placed" push), on a one-tick bid0
+   * flicker between the two snapshots. `entry0FloorBlocksReanchor` cannot
+   * catch this class: it answers "may we LOWER?" and deliberately permits
+   * equal-at-tick (a 786-fix requirement — a candidate that tick-rounds to
+   * the floor must be allowed so a legal re-anchor is never refused).
+   *
+   * It carries the guard's bid0 (not the computed entry-0 price) so the
+   * reinit reproduces the approved price through computeEntry0Price itself —
+   * no hand-rolled inverse-gap formula that could drift from the real one.
+   * When set, the reinit checks the fresh REST candidate against the
+   * CANCELLED order's price at tick granularity: a candidate that would
+   * re-place the same venue price falls back to THIS reference — the raise
+   * the cancel was spent on — instead of re-listing the identical price.
+   *
+   * Set only by the precise guard path in `checkAndPerformReset` (live bid0
+   * usable AND the rebuild passed the unchanged + monotonic guards). Null
+   * for the releases that approve without computing a price (bid0
+   * unknown/stale, cap-pinned heartbeat, maxEntryPrice tightening) — those
+   * keep their existing re-anchor semantics. The approved rebuild always
+   * tick-rounds strictly above the cancelled price (guard precondition), so
+   * the fallback can never lower entry 0.
+   *
+   * Cleared by `resetLadder()` alongside `_reinitEntry0Floor` — the single
+   * cleanup point (a TP-filled reinit has floor=null AND this=null, so it
+   * re-anchors freely at the fresh market). In-process only, same scope
+   * limitation as the floor.
+   *
+   * Known residual, deliberate: the fallback only guards the usable-book
+   * precise-approval path. When the reinit's REST payload has no usable book
+   * (missing orderBook, bid0 <= 0, or no ask0 to prove passivity), the reinit
+   * keeps the stale pre-reset referencePrice and reproduces the identical
+   * price — pre-existing behavior this fix does not extend, because without a
+   * fresh book the approved raise cannot be re-verified as passive. The same
+   * applies to releases that approved without a computed price (bid0
+   * unknown/stale, cap-pinned heartbeat, maxEntryPrice tightening): those
+   * carry no approved reference by design.
+   */
+  private _resetApprovedRefPrice: Decimal | null = null;
+
+  /**
    * Venue tick size for the strategy's symbol, loaded from the exchange's
    * symbol metadata via getInitialDataConfig().fetchSymbolInfo. The engine
    * rounds every order price to this tick (PrecisionUtils.roundPrice,
@@ -705,6 +757,63 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
   }
 
   /**
+   * Snapshot-split fallback gate (production 783, 2026-12-01): should the
+   * reset-driven reinit anchor at the guard-APPROVED reference instead of the
+   * fresh REST bid0?
+   *
+   * Fires only when ALL hold:
+   * - a reset floor exists (the cancelled entry-0 order's price) and a
+   *   guard-approved reference was carried across the cancel -> reinit gap
+   *   (precise guard path only; cap-tightening / bid0-unknown releases carry
+   *   none);
+   * - the fresh REST candidate would re-place the IDENTICAL cancelled venue
+   *   price (tick-rounds equal to the floor) — the churn this fix closes.
+   *   `entry0FloorBlocksReanchor` deliberately permits this candidate
+   *   (equal-at-tick must re-anchor, the 786-fix requirement), so this class
+   *   is caught here instead;
+   * - the approved rebuild re-verified at execution time: strictly above the
+   *   floor tick (never lowers entry 0) and strictly below the fresh ask
+   *   (never crosses into a taker fill — the approved bid0 is above the fresh
+   *   bid0 by construction, so a small/zero entry gap could otherwise place a
+   *   crossing buy).
+   *
+   * When any check fails the reinit takes the normal re-anchor branch, which
+   * is the pre-fix behaviour for that input.
+   */
+  private shouldFallbackToApprovedRef(
+    freshBid0: Decimal,
+    freshAsk0: Decimal | undefined,
+    floor: Decimal | null,
+    approvedRef: Decimal | null,
+  ): boolean {
+    if (!floor || !floor.gt(0) || !approvedRef || !approvedRef.gt(0)) return false;
+    // If computeEntry0Price cannot produce a candidate for the fresh bid0
+    // (invalid reference/gap), 0 cannot equal a positive floor — the normal
+    // re-anchor runs, same as before this fix.
+    const freshCandidate = this.computeEntry0Price(freshBid0) ?? new Decimal(0);
+    if (!this.roundToVenueTick(freshCandidate).eq(this.roundToVenueTick(floor))) {
+      return false;
+    }
+    // Re-verify the approved raise at execution time: it must still be a
+    // strict raise over the cancelled price (guard precondition enforced
+    // structurally, not just documented) ...
+    const approvedEntry0 = this.computeEntry0Price(approvedRef);
+    if (
+      !approvedEntry0 ||
+      !this.roundToVenueTick(approvedEntry0).gt(this.roundToVenueTick(floor))
+    ) {
+      return false;
+    }
+    // ... and it must remain a PASSIVE order against the fresh book: strictly
+    // below the fresh ask0. The approved bid0 is above the fresh bid0 by
+    // construction, so with a small/zero entry gap the approved rebuild could
+    // sit at or above the fresh ask and fill as a taker — refuse the fallback
+    // and let the normal re-anchor place the fresh (passive) price instead.
+    if (!freshAsk0 || !freshAsk0.gt(0)) return false;
+    return this.roundToVenueTick(approvedEntry0).lt(this.roundToVenueTick(freshAsk0));
+  }
+
+  /**
    * Compute the price of ladder step `i` given the entryBase price.
    *
    * With progressive stepValue (stepValueAdd / stepValueRatio):
@@ -985,8 +1094,11 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
     // A reset-driven reinit must not lower entry 0, so its floor is read (and
     // here dropped) by whatever rebuild consumes it. resetLadder() is the single
     // cleanup point: it also runs for a TP-filled new cycle, which must be free
-    // to re-anchor at the current market.
+    // to re-anchor at the current market. The guard-approved reference has the
+    // same producer and the same one-shot semantics (consumed by the reinit's
+    // same-price fallback), so it clears here too.
     this._reinitEntry0Floor = null;
+    this._resetApprovedRefPrice = null;
     this._currentAsk0 = new Decimal(0);
 
     // Cap previousCycleOrderIds to prevent unbounded growth over long-running
@@ -3460,11 +3572,16 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
       // previousCycleOrderIds to handle delayed WS pushes.
       // The entry-0 floor is read before resetLadder() clears it: it is set by the
       // reset that requested this reinit, and is null for a TP-filled new cycle
-      // (which must re-anchor freely).
+      // (which must re-anchor freely). The guard-approved reference is read for
+      // the same reason (same producer, same lifecycle).
       const entry0Floor = this._reinitEntry0Floor;
+      const approvedRef = this._resetApprovedRefPrice;
       this.resetLadder();
       if (initialData.orderBook) {
         const freshBid0 = initialData.orderBook.bids?.[0]?.[0];
+        // Captured here (same payload) for shouldFallbackToApprovedRef's
+        // passive-order check and below for TP price capping.
+        const freshAsk0 = initialData.orderBook.asks?.[0]?.[0];
         if (freshBid0 && freshBid0.gt(0)) {
           if (this.entry0FloorBlocksReanchor(freshBid0, entry0Floor)) {
             // Monotonic entry-0 rule: the fresh bid0 sits BELOW the price the
@@ -3478,6 +3595,49 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
                 `${this.computeEntry0Price(freshBid0)?.toString()}, below the ` +
                 `cancelled order's ${entry0Floor!.toString()}. Keeping ` +
                 `referencePrice=${this.referencePrice.toString()}.`,
+            );
+          } else if (
+            this.shouldFallbackToApprovedRef(
+              freshBid0,
+              freshAsk0,
+              entry0Floor,
+              approvedRef,
+            )
+          ) {
+            // Snapshot-split churn (production 783, 2026-12-01): the reset guard
+            // approved a raise on a live bid0, but this fresh REST bid0 computes
+            // an entry 0 that tick-rounds back to the CANCELLED order's price —
+            // re-listing the identical price the cancel just removed (1-2s
+            // no-order window + duplicate "Order Placed" push, zero fill-
+            // probability gain). entry0FloorBlocksReanchor permits this on
+            // purpose (equal-at-tick must re-anchor, the 786 fix requirement),
+            // so this class is caught HERE instead: fall back to the guard's
+            // approved reference — the raise the cancel was spent on, reproduced
+            // through computeEntry0Price so no inverse formula can drift.
+            // shouldFallbackToApprovedRef also re-verifies at execution time
+            // that the approved rebuild stays strictly below the fresh ask and
+            // strictly above the floor tick, so the fallback can never lower
+            // entry 0 and never crosses into a taker fill. Visible alert:
+            // the strategy's own logger is silent in production, and this is a
+            // recovery decision worth seeing in docker logs.
+            this.logVisibleAlert(
+              `reinit_sameprice_fallback:${this.getStrategyId()}`,
+              `strategyId=${this.getStrategyId()} symbol=${this._symbol}: reset-driven ` +
+                `reinit fell back to the guard-approved reference ${approvedRef!.toString()} ` +
+                `(entry0 ${this.computeEntry0Price(approvedRef!)?.toString()}) — the fresh ` +
+                `REST bid0 ${freshBid0.toString()} would have re-placed the identical ` +
+                `cancelled price ${entry0Floor!.toString()} (snapshot split).`,
+            );
+            this.referencePrice = approvedRef!;
+            // Same anchor-write semantics as the normal re-anchor branch below:
+            // sync _currentBid0 to the anchor, deliberately unstamped (see the
+            // comment there — an anchor value is not push evidence).
+            this._currentBid0 = approvedRef!;
+            this._currentBid0Time = 0;
+            this._logger.info(
+              `[processInitialData] Reinit: using guard-approved reference ` +
+                `${this.referencePrice.toString()} (fresh bid0 ${freshBid0.toString()} ` +
+                `would re-place the identical entry-0 price ${entry0Floor!.toString()}).`,
             );
           } else {
             this.referencePrice = freshBid0;
@@ -3505,8 +3665,9 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
             `[processInitialData] Reinit: orderbook fetched but bid0 is empty/invalid. Keeping stale reference: ${this.referencePrice.toString()}`,
           );
         }
-        // Capture ask0 for TP price capping
-        const freshAsk0 = initialData.orderBook.asks?.[0]?.[0];
+        // Capture ask0 for TP price capping. Declared before the branch tree:
+        // shouldFallbackToApprovedRef needs it as the passive-order evidence
+        // for the approved-reference fallback.
         if (freshAsk0 && freshAsk0.gt(0)) {
           this._currentAsk0 = freshAsk0;
         }
@@ -5447,6 +5608,13 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
     // maxEntryPrice=0.44 for hours cancelled and re-placed the identical 0.44
     // entry every ~15-40 min with zero fills.
     const originEntry0Price = entry0Order.price;
+    // The live-bid0 reference whose rebuild the guard APPROVES, if any: set
+    // only when a live bid0 was available (the precise path) AND the computed
+    // rebuild price passed both the unchanged and monotonic guards. Consumed
+    // below when the reset is released, so the reinit can fall back to it when
+    // its own fresh REST candidate would tick-round back to the cancelled
+    // price (see _resetApprovedRefPrice).
+    let guardApprovedRef: Decimal | null = null;
     // One reset interval, not a multiple: `_currentBid0Time` is stamped only by
     // orderbook pushes (never by the init/reinit anchor writes — see the field
     // doc), so a bid0 carried over from a dead feed is already older than the
@@ -5493,6 +5661,11 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
         const venueOrigin = this.roundToVenueTick(originEntry0Price);
         const venueNew = this.roundToVenueTick(newEntry0Price);
         if (this.maxEntryPrice.gt(0) && originEntry0Price.gt(this.maxEntryPrice)) {
+          // Risk-cap tightening deliberately does NOT set guardApprovedRef:
+          // the rebuild here is expected to LOWER entry 0 down to the cap, so
+          // there is no approved raise to carry, and the reinit must re-anchor
+          // at the fresh market, not at a stale "approved" price from before
+          // the cap change.
           this._logger.warn(
             `[checkAndPerformReset] Entry-price guard: EXTRA reset allowed — the ` +
               `resting entry0 ${originEntry0Price.toString()} is ABOVE the current ` +
@@ -5509,6 +5682,11 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
           );
           return [];
         } else {
+          // The raise the cancel is about to be spent on. Record the guard's
+          // bid0 snapshot so the reinit can fall back to it (via
+          // computeEntry0Price — no inverse formula) if its fresh REST bid0
+          // flickers back and would re-place the identical cancelled price.
+          guardApprovedRef = guardBid0;
           this._logger.debug(
             `[checkAndPerformReset] Entry-price guard: reset approved — the rebuild ` +
               `raises entry0 (${originEntry0Price.toString()} -> ${newEntry0Price.toString()}).`,
@@ -5608,6 +5786,16 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
     // entry 0" hold on the rebuild itself, not just on this decision.
     this._reinitEntry0Floor =
       originEntry0Price && originEntry0Price.gt(0) ? originEntry0Price : null;
+    // Carry the guard-APPROVED reference across the same gap. When the reset
+    // was approved on a live bid0 (the precise path), this is the snapshot
+    // whose computed entry-0 tick-rounded STRICTLY ABOVE the resting price —
+    // the raise the cancel was spent on. If the reinit's fresh REST candidate
+    // would tick-round back to the cancelled price (production 783: WS 0.2499
+    // approved, REST 0.2498 recomputed the identical 0.2477), the reinit falls
+    // back to it instead of re-listing the identical price. Null for the
+    // releases that approved without computing a price (bid0 unknown/stale,
+    // cap-pinned heartbeat) — those keep their existing re-anchor semantics.
+    this._resetApprovedRefPrice = guardApprovedRef;
     this._logger.info(
       `[checkAndPerformReset] Reset triggered: entry 0 has been pending for ${Math.floor(elapsedMs / 1000)}s ` +
         `(resetInterval=${this.resetInterval}min). Cancelling entry 0.`,
