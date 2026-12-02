@@ -66,10 +66,15 @@ class _AdminTradingPairsScreenState extends State<AdminTradingPairsScreen> {
     }).toList();
   }
 
-  void _showMessage(String key, String fallback, {bool isError = false}) {
+  void _showMessage(
+    String key,
+    String fallback, {
+    bool isError = false,
+    Map<String, String>? params,
+  }) {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: CopyText(key, fallback: fallback),
+        content: CopyText(key, params: params, fallback: fallback),
         backgroundColor: isError
             ? Colors.red
             : Theme.of(context).colorScheme.primary,
@@ -115,6 +120,7 @@ class _AdminTradingPairsScreenState extends State<AdminTradingPairsScreen> {
         'screen.admin_trading_pairs.update_failed',
         result.message ?? 'Failed to update status',
         isError: true,
+        params: {'error': result.message ?? ''},
       );
     }
   }
@@ -160,6 +166,7 @@ class _AdminTradingPairsScreenState extends State<AdminTradingPairsScreen> {
         'screen.admin_trading_pairs.delete_failed',
         result.message ?? 'Failed to delete trading pair',
         isError: true,
+        params: {'error': result.message ?? ''},
       );
     }
   }

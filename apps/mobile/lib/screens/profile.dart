@@ -1525,8 +1525,12 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 } catch (_) {
                   if (!context.mounted) return;
                   ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: CopyText('theme.admin.login_failed', fallback: "Login failed{{error}}", ),
+                    SnackBar(
+                      content: CopyText(
+                        'theme.admin.login_failed',
+                        params: const {'error': ''},
+                        fallback: 'Login failed{{error}}',
+                      ),
                     ),
                   );
                 }
