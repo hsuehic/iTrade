@@ -2336,8 +2336,12 @@ export class BinanceExchange extends BaseExchange {
     if (this.userWs) return; // already started
 
     // Setup WebSocket for real-time updates
+    // apiSecret is required: spot user data subscribes via the WebSocket API
+    // method userDataStream.subscribe.signature (listenKey REST endpoints
+    // retired by Binance, 410 Gone).
     this.userWs = new BinanceWebsocket({
       apiKey: this.credentials.apiKey,
+      apiSecret: this.credentials.secretKey,
       network: this._isTestnet ? 'testnet' : 'mainnet',
       autoReconnect: true,
     });
@@ -2360,7 +2364,15 @@ export class BinanceExchange extends BaseExchange {
       if (balances.length) this.emit('accountUpdate', 'futures', balances);
       if (positions.length) this.emit('positionUpdate', 'futures', positions);
     });
-    await this.userWs.start();
+    try {
+      await this.userWs.start();
+    } catch (error) {
+      // Do not leave a dead instance behind: `if (this.userWs) return` at the
+      // top would otherwise make every later subscribeToUserData() call a
+      // silent no-op after a failed start (e.g. missing secretKey).
+      this.userWs = undefined;
+      throw error;
+    }
 
     // Fetch and emit initial account state per wallet (spot / futures)
     // Binance user data streams only push changes, not initial snapshots

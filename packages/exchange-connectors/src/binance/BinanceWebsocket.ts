@@ -1,6 +1,7 @@
 import WebSocket from 'ws';
 import axios from 'axios';
 import EventEmitter from 'events';
+import { createHmac } from 'node:crypto';
 
 import { StreamRawMapping } from './type';
 import { WSDataEvent } from '../base/TypedEventEmiter';
@@ -18,6 +19,7 @@ type NetworkType = 'mainnet' | 'testnet';
 interface WSConfig {
   network: NetworkType;
   apiKey?: string;
+  apiSecret?: string;
   autoReconnect?: boolean;
   reconnectInterval?: number;
   pingInterval?: number;
@@ -41,6 +43,10 @@ export class BinanceWebsocket extends EventEmitter<BinanceWebsocketEventMap> {
   private activityTimers: Map<MarketType, NodeJS.Timeout> = new Map();
   private reconnectTimers: Map<MarketType, NodeJS.Timeout> = new Map();
   private lastActivityAt: Map<MarketType, number> = new Map();
+  /** True once start() decides the spot socket carries the user data stream
+   * (WebSocket API mode) — the connection then uses the ws-api URL and sends
+   * a signed userDataStream.subscribe.signature on open. */
+  private spotUserDataActive = false;
   constructor(private config: WSConfig) {
     super();
     this.config = {
@@ -54,6 +60,15 @@ export class BinanceWebsocket extends EventEmitter<BinanceWebsocketEventMap> {
   /** ==================== Public API ==================== */
   async start() {
     if (this.config.apiKey) {
+      // Spot user data no longer uses a REST listenKey: the POST/PUT
+      // /api/v3/userDataStream endpoints were retired by Binance (410 Gone,
+      // verified 2026-12-02). Spot user data now arrives over the WebSocket
+      // API via userDataStream.subscribe.signature, which needs the apiSecret.
+      if (!this.config.apiSecret) {
+        throw new Error(
+          'BinanceWebsocket: apiSecret is required for the user data stream',
+        );
+      }
       await this.initUserDataStream('spot');
       await this.initUserDataStream('futures');
     } else {
@@ -113,9 +128,7 @@ export class BinanceWebsocket extends EventEmitter<BinanceWebsocketEventMap> {
 
     if (listenKey) {
       if (isSpot)
-        return net === 'testnet'
-          ? `wss://testnet.binance.vision/ws/${listenKey}`
-          : `wss://stream.binance.com/ws/${listenKey}`;
+        throw new Error('Spot user data no longer uses listenKey WebSocket URLs');
       else
         // Updated April 2026: Use new /private endpoint with explicit events subscription.
         // The old wss://fstream.binance.com/ws/<listenKey> was decommissioned on 2026-04-23.
@@ -142,14 +155,23 @@ export class BinanceWebsocket extends EventEmitter<BinanceWebsocketEventMap> {
   private async initUserDataStream(market: MarketType) {
     if (!this.config.apiKey) return;
 
+    if (market === 'spot') {
+      // Binance retired the Spot listenKey REST endpoints
+      // (POST/PUT /api/v3/userDataStream -> 410 Gone, verified 2026-12-02),
+      // so spot user data now runs on the WebSocket API: connect to
+      // wss://ws-api.binance.com and send a signed
+      // userDataStream.subscribe.signature request on open. The subscription
+      // must be re-sent after every reconnect; there is no listenKey and no
+      // keep-alive timer for this market any more.
+      this.spotUserDataActive = true;
+      this.connectMarket(market);
+      return;
+    }
+
     const url =
-      market === 'spot'
-        ? this.config.network === 'testnet'
-          ? 'https://testnet.binance.vision/api/v3/userDataStream'
-          : 'https://api.binance.com/api/v3/userDataStream'
-        : this.config.network === 'testnet'
-          ? 'https://testnet.binancefuture.com/fapi/v1/listenKey'
-          : 'https://fapi.binance.com/fapi/v1/listenKey';
+      this.config.network === 'testnet'
+        ? 'https://testnet.binancefuture.com/fapi/v1/listenKey'
+        : 'https://fapi.binance.com/fapi/v1/listenKey';
 
     try {
       const resp = await axios.post(url, undefined, {
@@ -164,41 +186,72 @@ export class BinanceWebsocket extends EventEmitter<BinanceWebsocketEventMap> {
         this.keepAliveTimers.delete(market);
       }
 
-      const interval = market === 'spot' ? 20 * 60 * 1000 : 30 * 60 * 1000;
-      const timer = setInterval(() => this.keepAliveListenKey(market), interval);
+      const timer = setInterval(() => this.keepAliveListenKey(market), 30 * 60 * 1000);
       this.keepAliveTimers.set(market, timer);
 
       this.connectMarket(market, key); // User Data Stream WS
-    } catch {
-      // noop
+    } catch (error) {
+      // Never swallow user-data bootstrap failures silently: the previous
+      // bare `catch {}` here hid the spot listenKey 410 retirement for
+      // months with zero log lines anywhere.
+      console.error(`BinanceWebsocket: ${market} listenKey request failed`, error);
     }
+  }
+
+  /**
+   * Spot user data on the WebSocket API: subscribe with a signed
+   * userDataStream.subscribe.signature request. The signed payload is the
+   * alphabetical `apiKey=...&timestamp=...` query string, HMAC-SHA256 with
+   * the API secret, hex-encoded — the same scheme as signed REST calls.
+   */
+  private sendSpotUserDataSubscribe(ws: WebSocket) {
+    const apiKey = this.config.apiKey!;
+    const apiSecret = this.config.apiSecret!;
+    const timestamp = Date.now();
+    // recvWindow tolerates clock skew between this host and Binance
+    // (default 5000ms is tight for VMs after NTP hiccups).
+    const recvWindow = 30000;
+    const payload = `apiKey=${apiKey}&recvWindow=${recvWindow}&timestamp=${timestamp}`;
+    const signature = createHmac('sha256', apiSecret).update(payload).digest('hex');
+
+    ws.send(
+      JSON.stringify({
+        id: 'spot-user-data-subscribe',
+        method: 'userDataStream.subscribe.signature',
+        params: { apiKey, recvWindow, timestamp, signature },
+      }),
+    );
   }
 
   private async keepAliveListenKey(market: MarketType) {
     const key = this.listenKeyMap.get(market);
     if (!key) return;
 
+    // Futures only: spot user data no longer uses a listenKey (it runs on
+    // the WebSocket API instead).
     const url =
-      market === 'spot'
-        ? this.config.network === 'testnet'
-          ? `https://testnet.binance.vision/api/v3/userDataStream?listenKey=${key}`
-          : `https://api.binance.com/api/v3/userDataStream?listenKey=${key}`
-        : this.config.network === 'testnet'
-          ? `https://testnet.binancefuture.com/fapi/v1/listenKey?listenKey=${key}`
-          : `https://fapi.binance.com/fapi/v1/listenKey?listenKey=${key}`;
+      this.config.network === 'testnet'
+        ? `https://testnet.binancefuture.com/fapi/v1/listenKey?listenKey=${key}`
+        : `https://fapi.binance.com/fapi/v1/listenKey?listenKey=${key}`;
 
     try {
       await axios.put(url, undefined, {
         headers: { 'X-MBX-APIKEY': this.config.apiKey },
       });
-    } catch {
-      // noop
+    } catch (error) {
+      console.warn(`BinanceWebsocket: ${market} listenKey keep-alive failed`, error);
     }
   }
 
   /** ==================== WebSocket Connect ==================== */
   private connectMarket(market: MarketType, listenKey?: string) {
-    const wsUrl = this.getWsUrl(market, listenKey);
+    // Spot user data runs on the WebSocket API (listenKey REST endpoints are
+    // retired); everything else keeps its original URL.
+    const isSpotUserData =
+      market === 'spot' && !listenKey && this.spotUserDataActive && !!this.config.apiKey;
+    const wsUrl = isSpotUserData
+      ? this.getSpotWsApiUrl()
+      : this.getWsUrl(market, listenKey);
     const ws = new WebSocket(wsUrl);
     this.wsMap.set(market, ws);
 
@@ -206,13 +259,35 @@ export class BinanceWebsocket extends EventEmitter<BinanceWebsocketEventMap> {
       this.lastActivityAt.set(market, Date.now());
       this.startPing(ws, market);
       this.startActivityMonitor(ws, market);
+      if (isSpotUserData) {
+        // The user data subscription lives and dies with the connection:
+        // re-send the signed subscribe on every (re)connect.
+        this.sendSpotUserDataSubscribe(ws);
+      }
       this.resubscribeAll(market);
     });
     ws.on('pong', () => this.lastActivityAt.set(market, Date.now()));
-    ws.on('ping', () => ws.pong());
+    // Server pings prove the connection is alive — count them as activity so
+    // an idle user-data socket is not needlessly recycled by the monitor
+    // (WS API pings every 20s; user data itself may be silent for hours).
+    ws.on('ping', () => {
+      this.lastActivityAt.set(market, Date.now());
+      ws.pong();
+    });
     ws.on('message', (msg) => this.handleMessage(msg, market));
-    ws.on('close', () => this.handleClose(market));
+    // Ignore close events from a REPLACED socket (e.g. eventStreamTerminated
+    // closed the old one while a reconnect had already installed a new one).
+    ws.on('close', () => {
+      if (this.wsMap.get(market) !== ws) return;
+      this.handleClose(market);
+    });
     ws.on('error', () => undefined);
+  }
+
+  private getSpotWsApiUrl() {
+    return this.config.network === 'testnet'
+      ? 'wss://ws-api.testnet.binance.vision/ws-api/v3'
+      : 'wss://ws-api.binance.com:443/ws-api/v3';
   }
 
   private startPing(ws: WebSocket, market: MarketType) {
@@ -271,12 +346,57 @@ export class BinanceWebsocket extends EventEmitter<BinanceWebsocketEventMap> {
       return;
     }
 
+    // WebSocket API frames: subscribe ACKs carry {id,status,result}, user data
+    // events arrive wrapped as {subscriptionId, event:{...}}.
+    if (market === 'spot' && this.spotUserDataActive) {
+      if (data.id === 'spot-user-data-subscribe') {
+        if (data.status !== 200) {
+          console.error(
+            'BinanceWebsocket: spot userDataStream.subscribe.signature failed',
+            JSON.stringify(data.error ?? data),
+          );
+        }
+        return;
+      }
+      if (data.status && data.status !== 200) {
+        // Error frame for any other request id on this connection — never
+        // drop it silently.
+        console.error(
+          'BinanceWebsocket: spot WS API request failed',
+          JSON.stringify(data.error ?? data),
+        );
+        return;
+      }
+      if (data.event) {
+        // Unwrap {subscriptionId, event} to the legacy event shape so the
+        // downstream normalizers keep working unchanged. serverShutdown also
+        // lands here and triggers a proactive reconnect below.
+        const event = data.event;
+        this.emit('data', event);
+        this.handleUserDataEvent(event, market);
+      }
+      return;
+    }
+
     this.emit('data', data);
 
+    this.handleUserDataEvent(data, market);
+
+    const stream = data.stream;
+    const marketSubs = this.subscriptions.get(market);
+    if (stream && marketSubs?.has(stream)) {
+      for (const listenerId of marketSubs.get(stream)!) {
+        const cb = this.listenerCallbacks.get(listenerId);
+        cb?.(data);
+      }
+      this.emit(`${market}:${stream}` as keyof BinanceWebsocketEventMap, data);
+    }
+  }
+
+  private handleUserDataEvent(data: any, market: MarketType) {
     // Handle user data stream events
     const eventType = data.e;
 
-    // Debug logging for user data events
     // Order updates
     if (eventType === 'executionReport' || eventType === 'ORDER_TRADE_UPDATE') {
       this.emit(`${market}:orderUpdate`, data);
@@ -293,19 +413,27 @@ export class BinanceWebsocket extends EventEmitter<BinanceWebsocketEventMap> {
     else if (eventType === 'ACCOUNT_UPDATE') {
       this.emit(`${market}:accountUpdate`, data);
     }
-    // Listen key expired warning
+    // Listen key expired warning (futures listenKey mode)
     else if (eventType === 'listenKeyExpired') {
       this.initUserDataStream(market).catch(() => undefined);
     }
-
-    const stream = data.stream;
-    const marketSubs = this.subscriptions.get(market);
-    if (stream && marketSubs?.has(stream)) {
-      for (const listenerId of marketSubs.get(stream)!) {
-        const cb = this.listenerCallbacks.get(listenerId);
-        cb?.(data);
-      }
-      this.emit(`${market}:${stream}` as keyof BinanceWebsocketEventMap, data);
+    // Spot WebSocket API subscription ended (token expiry / logout /
+    // unsubscribe) — close so the reconnect loop resubscribes; when
+    // autoReconnect is off this connection stays down (the API has no
+    // keep-alive equivalent for a terminated subscription).
+    else if (eventType === 'eventStreamTerminated') {
+      console.warn('BinanceWebsocket: spot user data event stream terminated');
+      const ws = this.wsMap.get(market);
+      if (ws) ws.close();
+    }
+    // The WS API server announces its own shutdown ~before the disconnect —
+    // reconnect immediately instead of waiting for the TCP close.
+    else if (eventType === 'serverShutdown') {
+      console.warn(
+        'BinanceWebsocket: spot WS API server shutdown announced, reconnecting',
+      );
+      const ws = this.wsMap.get(market);
+      if (ws) ws.close();
     }
   }
 
@@ -322,8 +450,14 @@ export class BinanceWebsocket extends EventEmitter<BinanceWebsocketEventMap> {
       this.keepAliveTimers.delete(market);
     }
 
+    // One reconnect timer per market: clear any stale timer before
+    // scheduling a new one.
+    const existingTimer = this.reconnectTimers.get(market);
+    if (existingTimer) clearTimeout(existingTimer);
+
     if (this.config.autoReconnect) {
       const timer = setTimeout(() => {
+        this.reconnectTimers.delete(market);
         // If we had a listen key, we must re-initialize to get a fresh one
         if (this.listenKeyMap.has(market)) {
           this.initUserDataStream(market).catch(() => undefined);
