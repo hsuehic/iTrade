@@ -155,10 +155,19 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
     return a.compareTo(b).sign * dir;
   }
 
-  void _showMessage(String key, String fallback, {bool isError = false}) {
+  /// Display label for a user: name, falling back to email when unset.
+  String _displayName(AdminUser user) =>
+      user.name.isEmpty ? user.email : user.name;
+
+  void _showMessage(
+    String key,
+    String fallback, {
+    bool isError = false,
+    Map<String, String>? params,
+  }) {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: CopyText(key, fallback: fallback),
+        content: CopyText(key, params: params, fallback: fallback),
         backgroundColor: isError
             ? Colors.red
             : Theme.of(context).colorScheme.primary,
@@ -174,12 +183,13 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
     required String confirmKey,
     required String confirmFallback,
     bool destructive = false,
+    Map<String, String>? params,
   }) async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: CopyText(titleKey, fallback: titleFallback),
-        content: CopyText(bodyKey, fallback: bodyFallback),
+        content: CopyText(bodyKey, params: params, fallback: bodyFallback),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(context).pop(false),
@@ -219,6 +229,7 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
         failureKey,
         result.message ?? failureFallback,
         isError: true,
+        params: {'error': result.message ?? ''},
       );
     }
   }
@@ -231,11 +242,19 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
           : 'screen.admin_users.promote_title',
       titleFallback: isDemote ? 'Demote to User' : 'Promote to Admin',
       bodyKey: 'screen.admin_users.role_change_body',
-      bodyFallback: isDemote
-          ? 'This user will lose admin access.'
-          : 'This user will gain full admin access.',
+      bodyFallback:
+          "Are you sure you want to change {{name}}'s role to {{role}}?",
       confirmKey: 'common.confirm',
       confirmFallback: 'Confirm',
+      params: {
+        'name': _displayName(user),
+        'role': CopyService.instance.t(
+          isDemote
+              ? 'screen.admin_users.role_user'
+              : 'screen.admin_users.role_admin',
+          fallback: isDemote ? 'User' : 'Admin',
+        ),
+      },
     );
     if (!confirmed || !mounted) return;
     await _runAction(
@@ -258,11 +277,12 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
           ? 'screen.admin_users.ban_body'
           : 'screen.admin_users.unban_body',
       bodyFallback: banned
-          ? 'The user will be signed out and blocked from signing in.'
-          : 'The user will be able to sign in again.',
+          ? 'Are you sure you want to ban {{name}}?'
+          : 'Are you sure you want to unban {{name}}?',
       confirmKey: banned ? 'screen.admin_users.ban_title' : 'common.confirm',
       confirmFallback: banned ? 'Ban user' : 'Confirm',
       destructive: banned,
+      params: {'name': _displayName(user)},
     );
     if (!confirmed || !mounted) return;
     await _runAction(
@@ -287,9 +307,10 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
       titleFallback: 'Login as user',
       bodyKey: 'screen.admin_users.impersonate_body',
       bodyFallback:
-          'You will be signed in as ${user.email}. All actions will be recorded in the audit log.',
+          'You will be logged in as {{name}}. All actions will be logged.',
       confirmKey: 'common.continue',
       confirmFallback: 'Continue',
+      params: {'name': _displayName(user)},
     );
     if (!confirmed || !mounted) return;
     setState(() => _actingUserId = user.id);
@@ -309,6 +330,7 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
         'screen.admin_users.impersonate_failed',
         result.message ?? 'Failed to start impersonation',
         isError: true,
+        params: {'error': result.message ?? ''},
       );
     }
   }
