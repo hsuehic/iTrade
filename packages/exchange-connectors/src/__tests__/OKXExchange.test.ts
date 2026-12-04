@@ -37,8 +37,8 @@ describe('OKXExchange getTransfers', () => {
     expect(getSpy).toHaveBeenCalled();
     const calls = getSpy.mock.calls;
 
-    // Both deposit-history and withdrawal-history are called
-    expect(calls.length).toBe(2);
+    // deposit-history, withdrawal-history, and funding bills are all called
+    expect(calls.length).toBe(3);
 
     // Check query params of the first call (deposit-history) encoded in URL
     const depositEndpoint = calls[0][0];
@@ -55,6 +55,212 @@ describe('OKXExchange getTransfers', () => {
     );
     expect(withdrawQuery.before).toBe(startTime.getTime().toString());
     expect(withdrawQuery.after).toBe(endTime.getTime().toString());
+
+    // Third call is the Funding-account bills stream (P2P/Fiat deposits)
+    const billsEndpoint = calls[2][0];
+    expect(billsEndpoint).toContain('/api/v5/asset/bills');
+    const billsQuery = Object.fromEntries(
+      new URLSearchParams(billsEndpoint.split('?')[1]),
+    );
+    expect(billsQuery.before).toBe(startTime.getTime().toString());
+    expect(billsQuery.after).toBe(endTime.getTime().toString());
+  });
+
+  it('maps P2P/Fiat funding bills (type 117) to DEPOSIT transfers', async () => {
+    // deposit-history: empty; withdrawal-history: empty; bills: one P2P fulfillment
+    getSpy.mockImplementation((endpoint: string) => {
+      if (endpoint.startsWith('/api/v5/asset/deposit-history')) {
+        return Promise.resolve({ data: { code: '0', msg: '', data: [] } });
+      }
+      if (endpoint.startsWith('/api/v5/asset/withdrawal-history')) {
+        return Promise.resolve({ data: { code: '0', msg: '', data: [] } });
+      }
+      return Promise.resolve({
+        data: {
+          code: '0',
+          msg: '',
+          data: [
+            {
+              billId: '6239508545335132',
+              ccy: 'USDT',
+              balChg: '149.7',
+              bal: '149.7',
+              type: '117',
+              ts: '1767295920000',
+            },
+            // Funding -> Trading internal move: must be excluded
+            {
+              billId: '6239508545335133',
+              ccy: 'USDT',
+              balChg: '-149.7',
+              bal: '0',
+              type: '131',
+              ts: '1767298800000',
+            },
+          ],
+        },
+      });
+    });
+
+    const transfers = await exchange.getTransfers(
+      new Date('2026-12-04T00:00:00Z'),
+      new Date('2026-12-04T23:59:59Z'),
+    );
+
+    // Only the P2P fulfillment is mapped; the Funding->Trading move is not
+    expect(transfers).toHaveLength(1);
+    expect(transfers[0]).toMatchObject({
+      id: '6239508545335132',
+      type: 'DEPOSIT',
+      asset: 'USDT',
+      network: 'P2P',
+      status: 'COMPLETED',
+    });
+    expect(transfers[0].amount.toString()).toBe('149.7');
+    expect(transfers[0].timestamp.getTime()).toBe(1767295920000);
+  });
+
+  it('does not double-count chain deposits present in both deposit-history and funding bills', async () => {
+    getSpy.mockImplementation((endpoint: string) => {
+      if (endpoint.startsWith('/api/v5/asset/deposit-history')) {
+        return Promise.resolve({
+          data: {
+            code: '0',
+            msg: '',
+            data: [
+              {
+                depId: 'dep-1',
+                txId: '0xabc123',
+                ccy: 'USDT',
+                amt: '10',
+                state: '2',
+                ts: '1763000000000',
+                chain: 'USDT-TRC20',
+              },
+            ],
+          },
+        });
+      }
+      if (endpoint.startsWith('/api/v5/asset/withdrawal-history')) {
+        return Promise.resolve({ data: { code: '0', msg: '', data: [] } });
+      }
+      // Same deposit also appears as a funding bill (type 1) — excluded by
+      // the type allowlist, so it must not create a second Transfer row.
+      return Promise.resolve({
+        data: {
+          code: '0',
+          msg: '',
+          data: [
+            {
+              billId: 'bill-1',
+              ccy: 'USDT',
+              balChg: '10',
+              bal: '10',
+              type: '1',
+              ts: '1763000000000',
+            },
+          ],
+        },
+      });
+    });
+
+    const transfers = await exchange.getTransfers(
+      new Date('2025-11-13T00:00:00Z'),
+      new Date('2025-11-13T23:59:59Z'),
+    );
+
+    expect(transfers).toHaveLength(1);
+    expect(transfers[0].id).toBe('dep-1');
+    expect(transfers[0].txId).toBe('0xabc123');
+    expect(transfers[0].amount.toString()).toBe('10');
+  });
+
+  it('maps fiat cancellation refunds (type 118, negative balChg) to WITHDRAW and skips malformed rows', async () => {
+    getSpy.mockImplementation((endpoint: string) => {
+      if (endpoint.startsWith('/api/v5/asset/deposit-history')) {
+        return Promise.resolve({ data: { code: '0', msg: '', data: [] } });
+      }
+      if (endpoint.startsWith('/api/v5/asset/withdrawal-history')) {
+        return Promise.resolve({ data: { code: '0', msg: '', data: [] } });
+      }
+      return Promise.resolve({
+        data: {
+          code: '0',
+          msg: '',
+          data: [
+            // A Fiat "sell crypto" fulfillment moves money OUT via P2P
+            {
+              billId: 'bill-out-1',
+              ccy: 'USDT',
+              balChg: '-80',
+              bal: '20',
+              type: '117',
+              ts: '1767300000000',
+            },
+            // Malformed rows must be skipped, not crash the poll
+            {
+              billId: 'bad-1',
+              ccy: 'USDT',
+              balChg: 'not-a-number',
+              bal: '20',
+              type: '117',
+              ts: '1767300001000',
+            },
+            { ccy: 'USDT', balChg: '5', bal: '25', type: '117', ts: '1767300002000' }, // no billId
+          ],
+        },
+      });
+    });
+
+    const transfers = await exchange.getTransfers(
+      new Date('2026-12-04T00:00:00Z'),
+      new Date('2026-12-04T23:59:59Z'),
+    );
+
+    expect(transfers).toHaveLength(1);
+    expect(transfers[0]).toMatchObject({
+      id: 'bill-out-1',
+      type: 'WITHDRAW',
+      asset: 'USDT',
+      network: 'P2P',
+    });
+    expect(transfers[0].amount.toString()).toBe('80');
+  });
+
+  it('still returns deposit/withdrawal history when the bills call fails', async () => {
+    getSpy.mockImplementation((endpoint: string) => {
+      if (endpoint.startsWith('/api/v5/asset/deposit-history')) {
+        return Promise.resolve({
+          data: {
+            code: '0',
+            msg: '',
+            data: [
+              {
+                depId: 'dep-ok',
+                txId: '0xok',
+                ccy: 'USDT',
+                amt: '5',
+                state: '2',
+                ts: '1763000000000',
+                chain: 'USDT-TRC20',
+              },
+            ],
+          },
+        });
+      }
+      if (endpoint.startsWith('/api/v5/asset/withdrawal-history')) {
+        return Promise.resolve({ data: { code: '0', msg: '', data: [] } });
+      }
+      return Promise.reject(new Error('bills endpoint down'));
+    });
+
+    const transfers = await exchange.getTransfers(
+      new Date('2025-11-13T00:00:00Z'),
+      new Date('2025-11-13T23:59:59Z'),
+    );
+
+    expect(transfers).toHaveLength(1);
+    expect(transfers[0].id).toBe('dep-ok');
   });
 });
 
