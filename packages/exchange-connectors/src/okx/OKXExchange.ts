@@ -1337,7 +1337,6 @@ export class OKXExchange extends BaseExchange {
     });
     const positionsRes = await this.httpClient.get(positionsSigned.endpoint, {
       headers: positionsSigned.headers,
-      params: { instId },
     });
 
     if (positionsRes.data.code !== '0') {
