@@ -1003,25 +1003,47 @@ export class OKXExchange extends BaseExchange {
       params,
     );
 
-    const [depositRes, withdrawRes] = await Promise.allSettled([
+    const signedBillsParams = this.signOKXRequest('GET', '/api/v5/asset/bills', {
+      ...params,
+    });
+
+    const [depositRes, withdrawRes, billsRes] = await Promise.allSettled([
       this.httpClient.get(signedDepositParams.endpoint, {
         headers: signedDepositParams.headers,
       }),
       this.httpClient.get(signedWithdrawParams.endpoint, {
         headers: signedWithdrawParams.headers,
       }),
+      // 🆕 Funding-account bills. P2P/Fiat purchases (e.g. buying USDT via P2P
+      // merchant) land in the Funding account as bill type 117 "[Fiat] Fulfill
+      // an order" and never appear in deposit-history, because no blockchain
+      // transaction ever happens. Without these rows, the PnL chart counts
+      // such inflows as trading profit (Δbalance − netTransfers, where
+      // netTransfers misses them). This endpoint is the Funding account's bill
+      // stream by definition (no accountType param exists).
+      this.httpClient.get(signedBillsParams.endpoint, {
+        headers: signedBillsParams.headers,
+      }),
     ]);
 
     const transfers: Transfer[] = [];
+    // Track transfer ids across the three streams. IDs come from disjoint
+    // namespaces (depId/wdId vs billId), so this cannot dedupe a chain deposit
+    // against its funding-bill twin — that is handled by the bill-type
+    // allowlist below (type 1 excluded). It guards against the same row
+    // appearing twice within one response.
+    const seenIds = new Set<string>();
 
     if (
       depositRes.status === 'fulfilled' &&
       depositRes.value.data.code === '0' &&
       Array.isArray(depositRes.value.data.data)
     ) {
-      transfers.push(
-        ...depositRes.value.data.data.map((d: any) => ({
-          id: d.depId || d.txId || uuidv4(),
+      for (const d of depositRes.value.data.data) {
+        const id = d.depId || d.txId || uuidv4();
+        seenIds.add(id);
+        transfers.push({
+          id,
           type: TransferType.DEPOSIT,
           asset: d.ccy,
           amount: new Decimal(d.amt),
@@ -1035,8 +1057,8 @@ export class OKXExchange extends BaseExchange {
           network: d.chain,
           txId: d.txId,
           exchange: this.name,
-        })),
-      );
+        });
+      }
     }
 
     if (
@@ -1044,9 +1066,11 @@ export class OKXExchange extends BaseExchange {
       withdrawRes.value.data.code === '0' &&
       Array.isArray(withdrawRes.value.data.data)
     ) {
-      transfers.push(
-        ...withdrawRes.value.data.data.map((w: any) => ({
-          id: w.wdId || w.txId || uuidv4(),
+      for (const w of withdrawRes.value.data.data) {
+        const id = w.wdId || w.txId || uuidv4();
+        seenIds.add(id);
+        transfers.push({
+          id,
           type: TransferType.WITHDRAW,
           asset: w.ccy,
           amount: new Decimal(w.amt),
@@ -1063,8 +1087,60 @@ export class OKXExchange extends BaseExchange {
           txId: w.txId,
           exchange: this.name,
           fee: new Decimal(w.fee || 0),
-        })),
-      );
+        });
+      }
+    }
+
+    // 🆕 Funding-account bills: map NON-chain funding inflows/outflows to
+    // Transfer rows. On-chain money movement is owned by deposit-history /
+    // withdrawal-history above (bill type 1 Deposit appears in BOTH streams —
+    // live data confirms the 11-13 USDT deposit shows up in each with no
+    // shared id, since asset/bills' response has no txId field — so including
+    // type 1 here would double-count; it is deliberately excluded).
+    // Only P2P/Fiat order movement belongs here:
+    //  - 117 [Fiat] Fulfill an order — money entering/leaving the exchange
+    //    via P2P merchant or fiat gateway, never on-chain.
+    //  - 118 [Fiat] Cancel an order — refunds of frozen fiat orders.
+    // Deliberately EXCLUDED: wallet-to-wallet moves within the same account
+    // (types 130/131 — e.g. Funding -> Trading), P2P customer-service freezes/
+    // unfreezes (132/133) which are not money movement, and fee rebates /
+    // yields / airdrops (68, 89, 229...) which are not principal cash flow.
+    // See OKX docs: GET /api/v5/asset/bills, field `type`.
+    const FUNDING_BILL_EXTERNAL_TYPES = new Set(['117', '118']);
+    if (
+      billsRes.status === 'fulfilled' &&
+      billsRes.value.data.code === '0' &&
+      Array.isArray(billsRes.value.data.data)
+    ) {
+      for (const b of billsRes.value.data.data) {
+        if (!FUNDING_BILL_EXTERNAL_TYPES.has(String(b.type))) continue;
+        // Skip rows without a bill id (cannot be keyed) or with an unusable
+        // balance change — one malformed row must not break the whole poll.
+        if (!b.billId) continue;
+        let balChg: Decimal;
+        try {
+          balChg = new Decimal(b.balChg || '0');
+        } catch {
+          continue;
+        }
+        if (!balChg.isFinite() || balChg.isZero()) continue;
+
+        const id = String(b.billId);
+        if (seenIds.has(id)) continue;
+        seenIds.add(id);
+
+        transfers.push({
+          id,
+          type: balChg.gt(0) ? TransferType.DEPOSIT : TransferType.WITHDRAW,
+          asset: b.ccy,
+          amount: balChg.abs(),
+          status: TransferStatus.COMPLETED,
+          timestamp: new Date(parseInt(b.ts)),
+          network: 'P2P', // fiat/P2P orders have no chain
+          txId: String(b.billId),
+          exchange: this.name,
+        });
+      }
     }
 
     // Sort by timestamp desc
