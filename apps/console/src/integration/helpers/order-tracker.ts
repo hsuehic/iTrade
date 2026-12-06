@@ -189,7 +189,30 @@ export class OrderTracker {
         return;
       }
 
-      const isNew = !this.orderManager.getOrder(order.id);
+      // A terminal state already recorded for this order is FINAL: a late
+      // OrderCreated (websocket NEW push arriving after its own FILLED/CANCELED/
+      // EXPIRED push — the Binance liquidation burst emits NEW→FILLED within
+      // milliseconds and the two handlers run on independent async chains)
+      // must never roll the row back to NEW. Same guard shape as
+      // handleOrderPartiallyFilled below.
+      // Assumption: a venue order id is never reused for a different order
+      // (Binance futures ids are global monotonically-increasing 19-digit
+      // numbers — see TradingEngine.sameVenueOrderId). If a venue ever DID
+      // reuse ids, a genuinely new order arriving here would be swallowed —
+      // but its later FILLED push still lands via handleOrderFilled, so the
+      // row converges; the guard cannot create an unfixable zombie.
+      const existingOrder = this.orderManager.getOrder(order.id);
+      if (
+        existingOrder &&
+        (existingOrder.status === 'FILLED' ||
+          existingOrder.status === 'CANCELED' ||
+          existingOrder.status === 'REJECTED' ||
+          existingOrder.status === 'EXPIRED')
+      ) {
+        return;
+      }
+
+      const isNew = !existingOrder;
       if (isNew) {
         this.totalOrders++;
       }
@@ -356,7 +379,8 @@ export class OrderTracker {
         existingOrder &&
         (existingOrder.status === 'FILLED' ||
           existingOrder.status === 'CANCELED' ||
-          existingOrder.status === 'REJECTED')
+          existingOrder.status === 'REJECTED' ||
+          existingOrder.status === 'EXPIRED')
       ) {
         return;
       }

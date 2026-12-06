@@ -625,6 +625,26 @@ export class BotInstance {
         order.id,
         order.clientOrderId,
       );
+      // Identity guard: some venues let sibling orders share one clientOrderId
+      // (the Binance liquidation burst files ~30 child orders under a single
+      // `autoclose-*` clOrdId), and `getOrder` queried by that shared key
+      // returns whichever child the venue picks — usually NOT this row, even
+      // though the clOrdId matches. The connector now prefers orderId (see
+      // BinanceExchange.getOrder), so this guard covers the clOrdId-fallback
+      // path (order.id missing) and any connector that still keys on clOrdId.
+      // The DB row's identity is its venue order
+      // id, so a response with a different id is a different order: writing it
+      // here would (a) overwrite a sibling row via the upsert (id keys the
+      // conflict path) and (b) leave this stale row stale forever.
+      if (!latestOrder || String(latestOrder.id) !== String(order.id)) {
+        // The response is a different order (venue matched only the shared
+        // clientOrderId, or matched nothing). Skip the refresh; the stale row
+        // stays for manual/audit review instead of being corrupted.
+        this.logger.warn(
+          `Skipping status refresh for order ${order.id}: getOrder returned a different order (${latestOrder.id}, clOrdId ${latestOrder.clientOrderId ?? 'n/a'}) for clOrdId ${order.clientOrderId ?? 'n/a'} — shared clientOrderId, venue cannot disambiguate.`,
+        );
+        return;
+      }
       const normalizedOrder: Order = {
         ...order,
         ...latestOrder,
@@ -634,6 +654,15 @@ export class BotInstance {
         strategyType: latestOrder.strategyType ?? order.strategyType,
         strategyName: latestOrder.strategyName ?? order.strategyName,
       };
+      // The venue response must never rename the row: the DB upsert keys on
+      // `id`, so a spread carrying a foreign id would write another row.
+      // Defence in depth — the identity guard above has already returned on
+      // any id mismatch, so this line normally re-asserts order.id ===
+      // latestOrder.id; it exists so that REMOVING the guard later cannot
+      // silently reintroduce the misdirected upsert. It does NOT protect the
+      // other identity-bearing fields (clientOrderId can still be overwritten
+      // by the sibling echo) — the guard is the real protection for those.
+      normalizedOrder.id = order.id;
 
       if (orderManager.getOrder(normalizedOrder.id)) {
         orderManager.updateOrder(normalizedOrder.id, normalizedOrder);

@@ -924,10 +924,19 @@ export class BinanceExchange extends BaseExchange {
       timestamp: Date.now(),
     };
 
-    if (clientOrderId) {
-      params.origClientOrderId = clientOrderId;
-    } else {
+    // orderId first, same as getOrder(): a shared clientOrderId (Binance
+    // liquidation child orders all carry one `autoclose-*` clOrdId) would
+    // cancel a SIBLING order — an irreversible misdirected action, worse than
+    // reading the wrong state. The venue order id is unambiguous.
+    // HARD CONSTRAINT for callers: when only a clientOrderId is available the
+    // clOrdId fallback below is only safe if that clOrdId is globally unique
+    // (the engine's E<sid>D<ts> ids are). A shared clOrdId here cancels an
+    // arbitrary sibling — callers must treat an empty orderId as "cannot
+    // safely cancel", not as "fall back".
+    if (orderId) {
       params.orderId = orderId;
+    } else if (clientOrderId) {
+      params.origClientOrderId = clientOrderId;
     }
 
     const signedParams = this.signRequest(params);
@@ -952,10 +961,16 @@ export class BinanceExchange extends BaseExchange {
       timestamp: Date.now(),
     };
 
-    if (clientOrderId) {
-      params.origClientOrderId = clientOrderId;
-    } else {
+    // orderId is the unambiguous key: venue-side special orders (Binance's
+    // liquidation engine files ~30 child orders under ONE shared
+    // `autoclose-*` clientOrderId), so querying by clientOrderId returns
+    // whichever sibling the venue picks — never reliably the row asked
+    // about. Prefer the venue order id; keep the clientOrderId fallback for
+    // callers that genuinely only have one (Binance accepts either key).
+    if (orderId) {
       params.orderId = orderId;
+    } else if (clientOrderId) {
+      params.origClientOrderId = clientOrderId;
     }
 
     const signedParams = this.signRequest(params);
