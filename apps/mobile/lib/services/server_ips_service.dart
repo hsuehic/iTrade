@@ -9,7 +9,7 @@ import 'api_client.dart';
 /// `app_settings` table (see /api/config/server-ips); this constant is only
 /// the built-in fallback used before the first fetch resolves or when the
 /// fetch fails, so display surfaces always render a sensible list.
-const List<String> kDefaultServerIps = ['202.73.36.25', '34.143.244.107'];
+const List<String> kDefaultServerIps = ['202.73.36.25'];
 
 /// In-memory TTL cache for the configured server IP whitelist so the
 /// wizard doesn't refetch the public endpoint on every rebuild.
