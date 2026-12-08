@@ -151,3 +151,21 @@ describe('shouldFireAccountAlert', () => {
     ).toBe(false);
   });
 });
+
+describe('threshold is a magnitude (sign-insensitive)', () => {
+  const base = { metric: 'roi' as const, direction: 'down' as const, periodKey: '2026-12' };
+  it('down 25 does not fire at -24.93 but fires at -25.1', () => {
+    expect(shouldFireAccountAlert({ ...base, threshold: 25, value: -24.93 })).toBe(false);
+    expect(shouldFireAccountAlert({ ...base, threshold: 25, value: -25.1 })).toBe(true);
+    expect(shouldFireAccountAlert({ ...base, threshold: -25, value: -24.93 })).toBe(false);
+  });
+  it('down 25 does not fire on a positive value', () => {
+    expect(shouldFireAccountAlert({ ...base, threshold: 25, value: 10 })).toBe(false);
+  });
+  it('strategy roiDown 5 behaves like -5', () => {
+    const s: StrategyAlertState = {};
+    evaluateStrategyAlert({ roiDown: 5 }, { roi: 0, pnl: 0 }, s, 0);
+    expect(evaluateStrategyAlert({ roiDown: 5 }, { roi: -4, pnl: 0 }, s, MIN)).toEqual([]);
+    expect(evaluateStrategyAlert({ roiDown: 5 }, { roi: -5.5, pnl: 0 }, s, 2 * MIN)).toHaveLength(1);
+  });
+});

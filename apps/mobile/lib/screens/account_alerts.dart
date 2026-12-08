@@ -168,8 +168,8 @@ class _AccountAlertsScreenState extends State<AccountAlertsScreen> {
                 Text(
                   'Get a push when your account ROI or PnL reaches a '
                   'threshold. Periods follow UTC calendar day / month / year; '
-                  'deposits and withdrawals are excluded. Use a negative '
-                  'threshold for losses.',
+                  'deposits and withdrawals are excluded. Enter the '
+                  'size of the move: falls to 25% means ROI <= -25%.',
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: Theme.of(context).hintColor,
                   ),

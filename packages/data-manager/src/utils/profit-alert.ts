@@ -37,8 +37,13 @@ export function hasStrategyAlert(cfg?: StrategyProfitAlertConfig | null): boolea
   );
 }
 
+/**
+ * Thresholds are magnitudes: "down 25" means value <= -25, "up 25" means
+ * value >= +25, regardless of the sign the user typed.
+ */
 function breached(direction: 'up' | 'down', value: number, threshold: number): boolean {
-  return direction === 'up' ? value >= threshold : value <= threshold;
+  const t = Math.abs(threshold);
+  return direction === 'up' ? value >= t : value <= -t;
 }
 
 /**

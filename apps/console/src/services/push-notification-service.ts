@@ -175,7 +175,7 @@ export class PushNotificationService {
     const notification = {
       title: `${icon} Strategy ${alert.strategyName}: ${label} ${
         alert.direction === 'up' ? 'above' : 'below'
-      } ${fmt(alert.threshold)}`,
+      } ${fmt(Math.abs(alert.threshold))}`,
       body: `${alert.symbol ? alert.symbol + ' · ' : ''}Current ${label}: ${fmt(alert.value)}`,
     };
     const data: Record<string, string> = {
@@ -217,7 +217,7 @@ export class PushNotificationService {
     const notification = {
       title: `${icon} ${alert.accountLabel}: ${label} ${
         alert.direction === 'up' ? 'above' : 'below'
-      } ${fmt(alert.threshold)} ${win}`,
+      } ${fmt(Math.abs(alert.threshold))} ${win}`,
       body: `Current ${label} ${win}: ${fmt(alert.value)} (UTC, net of deposits/withdrawals)`,
     };
     const data: Record<string, string> = {

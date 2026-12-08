@@ -662,7 +662,7 @@
         "up": "rises to",
         "down": "falls to"
       },
-      "hint": "Each alert fires once per period (UTC) and re-arms at the start of the next period. Use a negative threshold for losses.",
+      "hint": "Each alert fires once per period (UTC) and re-arms at the start of the next period. Enter the size of the move, e.g. "falls to 25%" means ROI at or below -25%.",
       "errors": {
         "load": "Failed to load alerts",
         "save": "Failed to save alert",
