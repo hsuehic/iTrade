@@ -378,6 +378,17 @@ void main() {
       );
       expect(tickerSwitch, findsOneWidget);
 
+      await tester.tap(find.text('Next'));
+      await tester.pumpAndSettle();
+
+      // ── Step 4: optional profit alert (fill ROI-down only) ──────────────
+      expect(find.text('Profit Alert'), findsWidgets);
+      await tester.enterText(
+        find.widgetWithText(TextField, 'ROI falls to (%)'),
+        '-5',
+      );
+      await tester.pumpAndSettle();
+
       // ── Submit ───────────────────────────────────────────────────────────
       await tester.ensureVisible(find.text('Create Strategy'));
       await tester.tap(find.text('Create Strategy'));
@@ -397,7 +408,7 @@ void main() {
       expect(post.body!['name'], 'E2E MA Strategy');
       expect(post.body!['type'], 'MovingAverageStrategy');
       expect(post.body!['exchange'], 'binance');
-      expect(post.body!['symbol'], 'BTCUSDT');
+      expect(post.body!['symbol'], 'BTC/USDT');
 
       final params = post.body!['parameters'] as Map<String, dynamic>;
       expect(params['maType'], 'sma');
@@ -421,6 +432,9 @@ void main() {
       });
       expect(subscription['ticker'], isNull);
       expect(subscription['method'], 'websocket');
+
+      // Only the filled threshold is sent; empty ones are omitted.
+      expect(post.body!['profitAlert'], {'roiDown': -5.0});
     },
   );
 

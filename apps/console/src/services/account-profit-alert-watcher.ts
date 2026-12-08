@@ -129,11 +129,22 @@ export class AccountProfitAlertWatcher {
             accountLabel: rule.accountInfoId
               ? (scoped[0]?.exchange ?? 'Account')
               : 'All accounts',
-            metric: rule.metric,
-            direction: rule.direction,
             window: w,
-            threshold: rule.threshold,
-            value,
+            trigger: {
+              metric: rule.metric,
+              direction: rule.direction,
+              threshold: rule.threshold,
+              value,
+            },
+            snap: {
+              roi,
+              pnl,
+              current,
+              baseline,
+              netDeposits: net,
+              windowStart: start,
+              accountCount: scoped.length,
+            },
           });
         } catch (e) {
           this.logger.error(`Account alert rule ${rule.id} failed`, e as Error);

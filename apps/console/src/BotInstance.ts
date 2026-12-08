@@ -93,15 +93,19 @@ export class BotInstance {
       dataManager,
       silentLogger,
       userId,
-      (strategy, t) =>
+      (strategy, t, snap) =>
         this.pushNotificationService.notifyStrategyProfitAlert({
           strategyId: strategy.id,
           strategyName: strategy.name,
           symbol: strategy.symbol,
-          metric: t.metric,
-          direction: t.direction,
-          threshold: t.threshold,
-          value: t.value,
+          exchange: strategy.exchange,
+          trigger: {
+            metric: t.metric,
+            direction: t.direction,
+            threshold: t.threshold,
+            value: t.value,
+          },
+          snap,
         }),
     );
 

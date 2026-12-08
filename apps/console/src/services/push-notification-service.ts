@@ -7,6 +7,11 @@ import {
   PushProvider,
   StrategyEntity,
   TypeOrmDataManager,
+  formatAccountAlert,
+  formatStrategyAlert,
+  type AccountSnapshot,
+  type AlertTriggerInfo,
+  type StrategySnapshot,
 } from '@itrade/data-manager';
 import {
   isPushEnabled,
@@ -151,16 +156,15 @@ export class PushNotificationService {
 
   /**
    * Strategy profit alert (ROI or absolute P&L crossed a user-set threshold).
-   * Push only; no automatic action is taken on the strategy.
+   * Shows both ROI and PnL plus detail. Push only; no action on the strategy.
    */
   async notifyStrategyProfitAlert(alert: {
     strategyId: number;
     strategyName: string;
     symbol?: string;
-    metric: 'roi' | 'pnl';
-    direction: 'up' | 'down';
-    threshold: number;
-    value: number;
+    exchange?: string;
+    trigger: AlertTriggerInfo;
+    snap: StrategySnapshot;
   }): Promise<void> {
     if (!isPushEnabled()) return;
     const userId = await this.resolveStrategyOwner(alert.strategyId);
@@ -168,24 +172,17 @@ export class PushNotificationService {
     const devices = await this.getActiveTokens(userId);
     if (devices.length === 0) return;
 
-    const icon = alert.direction === 'up' ? '📈' : '📉';
-    const label = alert.metric === 'roi' ? 'ROI' : 'PnL';
-    const fmt = (n: number) =>
-      alert.metric === 'roi' ? `${n.toFixed(2)}%` : n.toFixed(2);
-    const notification = {
-      title: `${icon} Strategy ${alert.strategyName}: ${label} ${
-        alert.direction === 'up' ? 'above' : 'below'
-      } ${fmt(Math.abs(alert.threshold))}`,
-      body: `${alert.symbol ? alert.symbol + ' · ' : ''}Current ${label}: ${fmt(alert.value)}`,
-    };
+    const notification = formatStrategyAlert(alert);
     const data: Record<string, string> = {
       event: 'profit_alert',
       scope: 'strategy',
       strategyId: String(alert.strategyId),
-      metric: alert.metric,
-      direction: alert.direction,
-      threshold: String(alert.threshold),
-      value: String(alert.value),
+      metric: alert.trigger.metric,
+      direction: alert.trigger.direction,
+      threshold: String(alert.trigger.threshold),
+      value: String(alert.trigger.value),
+      roi: String(alert.snap.roi),
+      pnl: String(alert.snap.netPnL),
     };
     for (const [platform, tokens] of groupByPlatform(devices)) {
       await this.sendAndLog(userId, platform, tokens, notification, data, 'trading');
@@ -198,37 +195,27 @@ export class PushNotificationService {
     alert: {
       ruleId: number;
       accountLabel: string;
-      metric: 'roi' | 'pnl';
-      direction: 'up' | 'down';
       window: 'day' | 'month' | 'year';
-      threshold: number;
-      value: number;
+      trigger: AlertTriggerInfo;
+      snap: AccountSnapshot;
     },
   ): Promise<void> {
     if (!isPushEnabled()) return;
     const devices = await this.getActiveTokens(userId);
     if (devices.length === 0) return;
 
-    const icon = alert.direction === 'up' ? '📈' : '📉';
-    const label = alert.metric === 'roi' ? 'ROI' : 'PnL';
-    const fmt = (n: number) =>
-      alert.metric === 'roi' ? `${n.toFixed(2)}%` : n.toFixed(2);
-    const win = { day: 'today', month: 'this month', year: 'this year' }[alert.window];
-    const notification = {
-      title: `${icon} ${alert.accountLabel}: ${label} ${
-        alert.direction === 'up' ? 'above' : 'below'
-      } ${fmt(Math.abs(alert.threshold))} ${win}`,
-      body: `Current ${label} ${win}: ${fmt(alert.value)} (UTC, net of deposits/withdrawals)`,
-    };
+    const notification = formatAccountAlert(alert);
     const data: Record<string, string> = {
       event: 'profit_alert',
       scope: 'account',
       ruleId: String(alert.ruleId),
-      metric: alert.metric,
-      direction: alert.direction,
+      metric: alert.trigger.metric,
+      direction: alert.trigger.direction,
       window: alert.window,
-      threshold: String(alert.threshold),
-      value: String(alert.value),
+      threshold: String(alert.trigger.threshold),
+      value: String(alert.trigger.value),
+      roi: String(alert.snap.roi),
+      pnl: String(alert.snap.pnl),
     };
     for (const [platform, tokens] of groupByPlatform(devices)) {
       await this.sendAndLog(userId, platform, tokens, notification, data, 'trading');

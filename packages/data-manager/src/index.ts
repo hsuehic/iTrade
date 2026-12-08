@@ -136,3 +136,10 @@ export type {
   StrategyAlertTrigger,
   AccountWindow,
 } from './utils/profit-alert';
+
+export { formatStrategyAlert, formatAccountAlert } from './utils/profit-alert-format';
+export type {
+  AlertTriggerInfo,
+  StrategySnapshot,
+  AccountSnapshot,
+} from './utils/profit-alert-format';

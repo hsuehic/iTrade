@@ -154,11 +154,17 @@ describe('shouldFireAccountAlert', () => {
 });
 
 describe('threshold is a magnitude (sign-insensitive)', () => {
-  const base = { metric: 'roi' as const, direction: 'down' as const, periodKey: '2026-12' };
+  const base = {
+    metric: 'roi' as const,
+    direction: 'down' as const,
+    periodKey: '2026-12',
+  };
   it('down 25 does not fire at -24.93 but fires at -25.1', () => {
     expect(shouldFireAccountAlert({ ...base, threshold: 25, value: -24.93 })).toBe(false);
     expect(shouldFireAccountAlert({ ...base, threshold: 25, value: -25.1 })).toBe(true);
-    expect(shouldFireAccountAlert({ ...base, threshold: -25, value: -24.93 })).toBe(false);
+    expect(shouldFireAccountAlert({ ...base, threshold: -25, value: -24.93 })).toBe(
+      false,
+    );
   });
   it('down 25 does not fire on a positive value', () => {
     expect(shouldFireAccountAlert({ ...base, threshold: 25, value: 10 })).toBe(false);
@@ -166,8 +172,12 @@ describe('threshold is a magnitude (sign-insensitive)', () => {
   it('strategy roiDown 5 behaves like -5', () => {
     const s: StrategyAlertState = {};
     evaluateStrategyAlert({ roiDown: 5 }, { roi: 0, pnl: 0 }, s, 0);
-    expect(evaluateStrategyAlert({ roiDown: 5 }, { roi: -4, pnl: 0 }, s, MIN)).toEqual([]);
-    expect(evaluateStrategyAlert({ roiDown: 5 }, { roi: -5.5, pnl: 0 }, s, 2 * MIN)).toHaveLength(1);
+    expect(evaluateStrategyAlert({ roiDown: 5 }, { roi: -4, pnl: 0 }, s, MIN)).toEqual(
+      [],
+    );
+    expect(
+      evaluateStrategyAlert({ roiDown: 5 }, { roi: -5.5, pnl: 0 }, s, 2 * MIN),
+    ).toHaveLength(1);
   });
 });
 
@@ -182,32 +192,64 @@ describe('evaluateAccountAlert cooldown', () => {
     const a = evaluateAccountAlert({ ...base, value: -26, nowMs: 0 });
     expect(a.fire).toBe(true);
     const b = evaluateAccountAlert({
-      ...base, value: -30, nowMs: 999 * MIN, lastTriggeredPeriod: '2026-12',
+      ...base,
+      value: -30,
+      nowMs: 999 * MIN,
+      lastTriggeredPeriod: '2026-12',
     });
     expect(b.fire).toBe(false);
-    const c = evaluateAccountAlert({ ...base, value: -30, nowMs: 0, cooldownMin: 0, lastTriggeredPeriod: '2026-12' });
+    const c = evaluateAccountAlert({
+      ...base,
+      value: -30,
+      nowMs: 0,
+      cooldownMin: 0,
+      lastTriggeredPeriod: '2026-12',
+    });
     expect(c.fire).toBe(false);
   });
   it('cooldown: fires once while staying breached', () => {
-    const a = evaluateAccountAlert({ ...base, value: -26, cooldownMin: 30, nowMs: 100 * MIN });
+    const a = evaluateAccountAlert({
+      ...base,
+      value: -26,
+      cooldownMin: 30,
+      nowMs: 100 * MIN,
+    });
     expect(a).toEqual({ fire: true, armed: false });
     const b = evaluateAccountAlert({
-      ...base, value: -27, cooldownMin: 30, armed: false,
-      lastTriggeredAt: new Date(100 * MIN), nowMs: 500 * MIN,
+      ...base,
+      value: -27,
+      cooldownMin: 30,
+      armed: false,
+      lastTriggeredAt: new Date(100 * MIN),
+      nowMs: 500 * MIN,
     });
     expect(b.fire).toBe(false);
   });
   it('cooldown: re-arms on recovery, respects cooldown, then fires again', () => {
-    const rec = evaluateAccountAlert({ ...base, value: -20, cooldownMin: 30, armed: false, nowMs: 110 * MIN });
+    const rec = evaluateAccountAlert({
+      ...base,
+      value: -20,
+      cooldownMin: 30,
+      armed: false,
+      nowMs: 110 * MIN,
+    });
     expect(rec).toEqual({ fire: false, armed: true });
     const tooSoon = evaluateAccountAlert({
-      ...base, value: -26, cooldownMin: 30, armed: true,
-      lastTriggeredAt: new Date(100 * MIN), nowMs: 120 * MIN,
+      ...base,
+      value: -26,
+      cooldownMin: 30,
+      armed: true,
+      lastTriggeredAt: new Date(100 * MIN),
+      nowMs: 120 * MIN,
     });
     expect(tooSoon.fire).toBe(false);
     const ok = evaluateAccountAlert({
-      ...base, value: -26, cooldownMin: 30, armed: true,
-      lastTriggeredAt: new Date(100 * MIN), nowMs: 131 * MIN,
+      ...base,
+      value: -26,
+      cooldownMin: 30,
+      armed: true,
+      lastTriggeredAt: new Date(100 * MIN),
+      nowMs: 131 * MIN,
     });
     expect(ok).toEqual({ fire: true, armed: false });
   });

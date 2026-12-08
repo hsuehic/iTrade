@@ -5,6 +5,7 @@ import {
   EventBus,
   InitialDataConfig,
   createEmptyPerformance,
+  type StrategyPerformance,
 } from '@itrade/core';
 import {
   TypeOrmDataManager,
@@ -13,6 +14,7 @@ import {
   type StrategyProfitAlertConfig,
   type StrategyAlertState,
   type StrategyAlertTrigger,
+  type StrategySnapshot,
   evaluateStrategyAlert,
   hasStrategyAlert,
 } from '@itrade/data-manager';
@@ -47,6 +49,7 @@ export class StrategyManager {
       state: StrategyAlertState;
       name: string;
       symbol?: string;
+      exchange?: string;
     }
   >();
 
@@ -60,8 +63,9 @@ export class StrategyManager {
     private logger: ILogger,
     private userId?: string, // 🆕 Support multi-user system
     private onProfitAlert?: (
-      strategy: { id: number; name: string; symbol?: string },
+      strategy: { id: number; name: string; symbol?: string; exchange?: string },
       trigger: StrategyAlertTrigger,
+      snap: StrategySnapshot,
     ) => Promise<void> | void,
   ) {
     this.eventBus = EventBus.getInstance();
@@ -302,26 +306,44 @@ export class StrategyManager {
   }
 
   /** Evaluate profit alert thresholds; push only, never touches the strategy. */
-  private checkProfitAlert(
-    strategyId: number,
-    performance: { pnl: { roi: { toString(): string }; netPnL: { toString(): string } } },
-  ): void {
+  private checkProfitAlert(strategyId: number, performance: StrategyPerformance): void {
     const entry = this.profitAlerts.get(strategyId);
     if (!entry || !this.onProfitAlert) return;
     try {
-      const roi = Number(performance.pnl.roi.toString());
-      const pnl = Number(performance.pnl.netPnL.toString());
+      const n = (v: { toString(): string } | undefined | null): number | undefined =>
+        v === undefined || v === null ? undefined : Number(v.toString());
+      const roi = n(performance.pnl.roi) ?? 0;
+      const netPnL = n(performance.pnl.netPnL) ?? 0;
       const triggers = evaluateStrategyAlert(
         entry.cfg,
-        { roi, pnl },
+        { roi, pnl: netPnL },
         entry.state,
         Date.now(),
       );
+      if (triggers.length === 0) return;
+      const pos = performance.position;
+      const snap: StrategySnapshot = {
+        roi,
+        netPnL,
+        realizedPnL: n(performance.pnl.realizedPnL),
+        unrealizedPnL: n(performance.pnl.unrealizedPnL),
+        totalFees: n(performance.pnl.totalFees),
+        side: pos?.side,
+        position: n(pos?.currentPosition),
+        avgEntryPrice: n(pos?.avgEntryPrice),
+        currentPrice: n(pos?.currentPrice),
+      };
       for (const t of triggers) {
         Promise.resolve(
           this.onProfitAlert(
-            { id: strategyId, name: entry.name, symbol: entry.symbol },
+            {
+              id: strategyId,
+              name: entry.name,
+              symbol: entry.symbol,
+              exchange: entry.exchange,
+            },
             t,
+            snap,
           ),
         ).catch((e) => this.logger.error('Profit alert push failed', e as Error));
       }
@@ -367,6 +389,7 @@ export class StrategyManager {
           state: {},
           name: dbStrategy.name,
           symbol: dbStrategy.normalizedSymbol || dbStrategy.symbol,
+          exchange: dbStrategy.exchange,
         });
       }
 
