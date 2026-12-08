@@ -28,13 +28,16 @@ fi
 # starts with a clean lock state.
 _clear_stale_git_locks() {
   GIT_DIR="$(git rev-parse --git-dir 2>/dev/null)" || return 0
-  # Top-level .git/*.lock files (index.lock, MERGE_HEAD.lock, etc.)
-  for f in "$GIT_DIR"/*.lock; do
-    [ -f "$f" ] && mv "$f" "${f}.stale" 2>/dev/null || true
+  # Only touch locks that are OLD. A fresh index.lock is held by the running
+  # git commit itself (e.g. `git commit -a` runs this hook while holding it);
+  # renaming it makes git fail with "unable to write new index file" and
+  # produces an EMPTY-tree commit. Stale locks left by a failed unlink() are
+  # always minutes old.
+  find "$GIT_DIR" -maxdepth 1 -name "*.lock" -mmin +2 2>/dev/null | while read -r f; do
+    mv "$f" "${f}.stale" 2>/dev/null || true
   done
-  # refs/*.lock files (refs/stash.lock, refs/heads/*.lock, etc.)
-  find "$GIT_DIR/refs" -name "*.lock" 2>/dev/null | while read -r f; do
-    [ -f "$f" ] && mv "$f" "${f}.stale" 2>/dev/null || true
+  find "$GIT_DIR/refs" -name "*.lock" -mmin +2 2>/dev/null | while read -r f; do
+    mv "$f" "${f}.stale" 2>/dev/null || true
   done
 }
 

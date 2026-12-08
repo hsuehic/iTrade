@@ -31,6 +31,13 @@ if has '^(packages/|apps/web/|apps/console/).*\.(ts|tsx|json)$'; then
   fi
 fi
 
+# Rule: any change to mobile app code requires a pubspec version bump.
+if echo "$CHANGED" | grep -qE '^apps/mobile/(lib|assets|test|android|ios)/'; then
+  if ! git diff HEAD -- apps/mobile/pubspec.yaml | grep -qE '^\+version:'; then
+    echo "❌ apps/mobile changed but pubspec.yaml version was not bumped"; FAIL=1
+  fi
+fi
+
 if has '^apps/mobile/.*\.dart$|^apps/mobile/pubspec.yaml$'; then
   command -v flutter >/dev/null || { echo "❌ flutter not found"; exit 1; }
   cd apps/mobile
