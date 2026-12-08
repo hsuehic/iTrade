@@ -444,6 +444,66 @@ export class BalanceHistoryRepository {
     return result;
   }
 
+  /**
+   * Per-account opening balance for a UTC calendar window (account alerts).
+   *   day   -> balance_hour  (latest row <= windowStart - 1ms)
+   *   month -> balance_day
+   *   year  -> balance_month
+   * Same semantics as the dashboard/admin ROI baseline: latest row at/before
+   * the cutoff; if the account has none (bound mid-window), fall back to its
+   * first non-zero row ever, so a pre-existing balance is never reported as
+   * profit. Accounts with no usable row are omitted.
+   */
+  async getAccountBaselines(
+    window: 'day' | 'month' | 'year',
+    windowStart: Date,
+    accountIds: number[],
+  ): Promise<Map<number, Decimal>> {
+    const out = new Map<number, Decimal>();
+    if (accountIds.length === 0) return out;
+    const repo: Repository<BalanceHistoryEntity> =
+      window === 'day'
+        ? this.hourRepo
+        : window === 'month'
+          ? this.dayRepo
+          : this.monthRepo;
+    const cutoff = new Date(windowStart.getTime() - 1);
+
+    const before = await repo
+      .createQueryBuilder('b')
+      .select('b.account_info_id', 'accountId')
+      .addSelect('b.total', 'total')
+      .addSelect(
+        'ROW_NUMBER() OVER (PARTITION BY b.account_info_id ORDER BY b.period DESC)',
+        'rn',
+      )
+      .where('b.account_info_id IN (:...ids)', { ids: accountIds })
+      .andWhere('b.period <= :cutoff', { cutoff })
+      .getRawMany<{ accountId: number; total: string; rn: string }>();
+    for (const r of before) {
+      if (Number(r.rn) === 1) out.set(Number(r.accountId), new Decimal(r.total));
+    }
+
+    const missing = accountIds.filter((id) => !out.has(id));
+    if (missing.length > 0) {
+      const first = await repo
+        .createQueryBuilder('b')
+        .select('b.account_info_id', 'accountId')
+        .addSelect('b.total', 'total')
+        .addSelect(
+          'ROW_NUMBER() OVER (PARTITION BY b.account_info_id ORDER BY b.period ASC)',
+          'rn',
+        )
+        .where('b.account_info_id IN (:...ids)', { ids: missing })
+        .andWhere('b.total > 0')
+        .getRawMany<{ accountId: number; total: string; rn: string }>();
+      for (const r of first) {
+        if (Number(r.rn) === 1) out.set(Number(r.accountId), new Decimal(r.total));
+      }
+    }
+    return out;
+  }
+
   // Add method to get time series for charts
   // Choose appropriate table based on interval
   private repoForInterval(interval: 'day' | 'month'): Repository<BalanceHistoryEntity> {

@@ -633,6 +633,41 @@
         "saveFailed": "保存账户失败",
         "verifyFailed": "凭证校验未通过，账户未保存"
       }
+    },
+    "alerts": {
+      "title": "收益提醒",
+      "description": "账户收益率或收益金额达到阈值时推送通知。周期按 UTC 自然日/月/年计算，已扣除充值和提现。",
+      "allAccounts": "全部账户",
+      "add": "添加提醒",
+      "delete": "删除",
+      "enabled": "启用",
+      "empty": "暂无提醒。",
+      "fields": {
+        "account": "账户",
+        "window": "统计周期",
+        "metric": "指标",
+        "direction": "触发条件",
+        "threshold": "阈值"
+      },
+      "window": {
+        "day": "按日",
+        "month": "按月",
+        "year": "按年"
+      },
+      "metric": {
+        "roi": "收益率",
+        "pnl": "收益金额"
+      },
+      "direction": {
+        "up": "上涨至",
+        "down": "下跌至"
+      },
+      "hint": "每条提醒每个周期（UTC）只触发一次，下个周期开始时重新生效。亏损请填负数。",
+      "errors": {
+        "load": "加载提醒失败",
+        "save": "保存提醒失败",
+        "threshold": "请输入有效的阈值"
+      }
     }
   },
   "settings": {
@@ -1782,6 +1817,10 @@
       "subscriptions": {
         "label": "订阅",
         "description": "用于分析的实时数据（可选）"
+      },
+      "profitAlert": {
+        "label": "收益提醒",
+        "description": "收益率或收益金额达到阈值时推送（可选）"
       }
     },
     "fields": {
@@ -1938,6 +1977,17 @@
       "subscriptionDesc": "活跃市场数据源",
       "initialDataTitle": "初始数据配置",
       "initialDataDesc": "启动时加载的历史数据"
+    },
+    "profitAlert": {
+      "description": "当该策略的收益率（%）或净收益金额触及阈值时推送通知。全部留空则不提醒。仅推送通知，不会自动停止策略。",
+      "fields": {
+        "roiUp": "收益率上涨至（%）",
+        "roiDown": "收益率下跌至（%）",
+        "pnlUp": "收益上涨至（金额）",
+        "pnlDown": "收益下跌至（金额）",
+        "cooldownMin": "重复提醒冷却（分钟）"
+      },
+      "hint": "每个阈值触及时提醒一次，数值回到阈值内后才会重新计入。修改在策略下次启动时生效。"
     }
   },
   "orders": {

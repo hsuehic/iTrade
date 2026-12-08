@@ -5,6 +5,7 @@ import { getDataManager } from '@/lib/data-manager';
 import { getSession } from '@/lib/auth';
 import { logIfImpersonating } from '@/lib/audit-log';
 import { notifyConfigChange } from '@/lib/console-notify';
+import { sanitizeProfitAlert } from '@/lib/profit-alert-validation';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
@@ -55,6 +56,7 @@ export async function POST(request: NextRequest) {
       parameters,
       initialDataConfig,
       subscription,
+      profitAlert,
     } = body;
 
     if (!name || !type || !symbol) {
@@ -78,6 +80,7 @@ export async function POST(request: NextRequest) {
       parameters,
       initialDataConfig,
       subscription,
+      profitAlert: sanitizeProfitAlert(profitAlert),
       userId: session.user.id,
     });
 

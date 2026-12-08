@@ -12,6 +12,9 @@ class Strategy {
   final Map<String, dynamic>? parameters;
   final Map<String, dynamic>? initialDataConfig;
   final Map<String, dynamic>? subscription;
+  /// Optional profit alert thresholds: roiUp/roiDown (%), pnlUp/pnlDown (amount),
+  /// cooldownMin. null => alerts disabled.
+  final Map<String, dynamic>? profitAlert;
   final String? errorMessage;
   final DateTime? lastExecutionTime;
   final DateTime createdAt;
@@ -31,6 +34,7 @@ class Strategy {
     this.parameters,
     this.initialDataConfig,
     this.subscription,
+    this.profitAlert,
     this.errorMessage,
     this.lastExecutionTime,
     required this.createdAt,
@@ -52,6 +56,7 @@ class Strategy {
       parameters: json['parameters'] as Map<String, dynamic>?,
       initialDataConfig: json['initialDataConfig'] as Map<String, dynamic>?,
       subscription: json['subscription'] as Map<String, dynamic>?,
+      profitAlert: json['profitAlert'] as Map<String, dynamic>?,
       errorMessage: json['errorMessage'] as String?,
       lastExecutionTime: json['lastExecutionTime'] != null
           ? DateTime.parse(json['lastExecutionTime'] as String)
@@ -76,6 +81,7 @@ class Strategy {
       'parameters': parameters,
       'initialDataConfig': initialDataConfig,
       'subscription': subscription,
+      'profitAlert': profitAlert,
       'errorMessage': errorMessage,
       'lastExecutionTime': lastExecutionTime?.toIso8601String(),
       'createdAt': createdAt.toIso8601String(),

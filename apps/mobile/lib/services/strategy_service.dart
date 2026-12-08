@@ -286,6 +286,7 @@ class StrategyService {
     Map<String, dynamic>? parameters,
     Map<String, dynamic>? initialDataConfig,
     Map<String, dynamic>? subscription,
+    Map<String, dynamic>? profitAlert,
   }) async {
     try {
       final Response response = await _apiClient.postJson(
@@ -299,6 +300,7 @@ class StrategyService {
           'parameters': parameters,
           'initialDataConfig': initialDataConfig,
           'subscription': subscription,
+          'profitAlert': profitAlert,
         },
       );
       if (response.statusCode == 201 && response.data is Map<String, dynamic>) {
@@ -324,6 +326,9 @@ class StrategyService {
     Map<String, dynamic>? parameters,
     Map<String, dynamic>? initialDataConfig,
     Map<String, dynamic>? subscription,
+    // When true, profitAlert is sent even if null (null clears the alert).
+    bool updateProfitAlert = false,
+    Map<String, dynamic>? profitAlert,
   }) async {
     try {
       final Map<String, dynamic> data = {};
@@ -336,6 +341,7 @@ class StrategyService {
       if (initialDataConfig != null)
         data['initialDataConfig'] = initialDataConfig;
       if (subscription != null) data['subscription'] = subscription;
+      if (updateProfitAlert) data['profitAlert'] = profitAlert;
 
       final Response response = await _apiClient.dio.patch(
         '/api/strategies/$id',

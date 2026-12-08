@@ -47,6 +47,7 @@ export { PositionEntity } from './entities/Position';
 export { StrategyEntity } from './entities/Strategy';
 export { StrategyPerformanceEntity } from './entities/StrategyPerformance';
 export { StrategyStatus, MarketType } from './entities/Strategy';
+export type { StrategyProfitAlertConfig } from './entities/Strategy';
 
 // Performance utilities
 export { performanceToEntity, entityToPerformance } from './utils/performance-converter';
@@ -82,6 +83,12 @@ export {
   PushProvider,
 } from './entities/PushDevice';
 export { PushNotificationLogEntity } from './entities/PushNotificationLog';
+export { AccountProfitAlertEntity } from './entities/AccountProfitAlert';
+export type {
+  AccountAlertMetric,
+  AccountAlertDirection,
+  AccountAlertWindow,
+} from './entities/AccountProfitAlert';
 export { AppSettingEntity } from './entities/AppSetting';
 export { HelpArticleEntity } from './entities/HelpArticle';
 export { TransferEntity } from './entities/Transfer';
@@ -111,3 +118,20 @@ export type {
 } from '@itrade/core';
 
 export type { TypeOrmDataManagerConfig } from './TypeOrmDataManager';
+
+// Profit alert logic (pure, UTC)
+export {
+  evaluateStrategyAlert,
+  hasStrategyAlert,
+  windowStartUtc,
+  windowPeriodKey,
+  netDepositsInWindow,
+  computeAccountReturn,
+  shouldFireAccountAlert,
+} from './utils/profit-alert';
+export type {
+  StrategyAlertKey,
+  StrategyAlertState,
+  StrategyAlertTrigger,
+  AccountWindow,
+} from './utils/profit-alert';

@@ -7,6 +7,8 @@ import { logIfImpersonating } from '@/lib/audit-log';
 import { buildStrategyLiveDetail } from '@/lib/strategy-detail-payload';
 import { notifyConfigChange } from '@/lib/console-notify';
 import { StrategyParameters } from '@itrade/core';
+import type { StrategyProfitAlertConfig } from '@itrade/data-manager';
+import { sanitizeProfitAlert } from '@/lib/profit-alert-validation';
 
 // Unrealized PnL on this route is computed live from the current market
 // price (see getCurrentPrice() below) — force-dynamic + revalidate:0 keep
@@ -114,6 +116,7 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
       parameters,
       initialDataConfig,
       subscription,
+      profitAlert,
     } = body;
 
     interface StrategyUpdates {
@@ -126,6 +129,7 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
       parameters?: StrategyParameters;
       initialDataConfig?: Record<string, unknown>;
       subscription?: Record<string, unknown>;
+      profitAlert?: StrategyProfitAlertConfig | null;
     }
 
     const updates: StrategyUpdates = {};
@@ -138,6 +142,7 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
     if (parameters !== undefined) updates.parameters = parameters;
     if (initialDataConfig !== undefined) updates.initialDataConfig = initialDataConfig;
     if (subscription !== undefined) updates.subscription = subscription;
+    if (profitAlert !== undefined) updates.profitAlert = sanitizeProfitAlert(profitAlert);
 
     await dataManager.updateStrategy(id, updates);
 

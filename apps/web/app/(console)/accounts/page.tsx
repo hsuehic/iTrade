@@ -4,6 +4,7 @@ import { redirect } from 'next/navigation';
 import { getTranslations } from 'next-intl/server';
 import { ApiKeyIpWhitelistNotice } from '@/components/accounts/api-key-ip-whitelist-notice';
 import { AccountList } from './account-list';
+import { AccountAlertsCard } from './account-alerts-card';
 import { getAccounts } from '@/app/actions/accounts';
 import {
   Card,
@@ -48,6 +49,9 @@ export default async function AccountsPage() {
             <AccountList initialAccounts={accounts} />
           </CardContent>
         </Card>
+        <AccountAlertsCard
+          accounts={accounts.map((a) => ({ id: a.id, exchange: a.exchange }))}
+        />
       </div>
     </SidebarInset>
   );

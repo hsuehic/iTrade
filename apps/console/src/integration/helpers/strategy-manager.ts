@@ -10,6 +10,11 @@ import {
   TypeOrmDataManager,
   StrategyStatus,
   type StrategyEntity,
+  type StrategyProfitAlertConfig,
+  type StrategyAlertState,
+  type StrategyAlertTrigger,
+  evaluateStrategyAlert,
+  hasStrategyAlert,
 } from '@itrade/data-manager';
 import {
   createStrategyInstance,
@@ -34,6 +39,16 @@ export class StrategyManager {
   private reportInterval: NodeJS.Timeout | null = null;
   private performanceSyncInterval: NodeJS.Timeout | null = null;
   private eventBus: EventBus;
+  // Profit alert config is read when the strategy starts (editing requires stop/start).
+  private profitAlerts = new Map<
+    number,
+    {
+      cfg: StrategyProfitAlertConfig;
+      state: StrategyAlertState;
+      name: string;
+      symbol?: string;
+    }
+  >();
 
   // Configuration
   private readonly SYNC_INTERVAL_MS: number;
@@ -44,6 +59,10 @@ export class StrategyManager {
     private dataManager: TypeOrmDataManager,
     private logger: ILogger,
     private userId?: string, // 🆕 Support multi-user system
+    private onProfitAlert?: (
+      strategy: { id: number; name: string; symbol?: string },
+      trigger: StrategyAlertTrigger,
+    ) => Promise<void> | void,
   ) {
     this.eventBus = EventBus.getInstance();
 
@@ -266,6 +285,7 @@ export class StrategyManager {
     for (const [strategyId, strategy] of this.strategies) {
       if (typeof strategy.instance.getPerformance === 'function') {
         const performance = strategy.instance.getPerformance();
+        this.checkProfitAlert(strategyId, performance);
         promises.push(
           this.dataManager.updateStrategyPerformance(strategyId, performance),
         );
@@ -278,6 +298,35 @@ export class StrategyManager {
       }
     } catch (error) {
       this.logger.error('❌ Failed to save performances to database', error as Error);
+    }
+  }
+
+  /** Evaluate profit alert thresholds; push only, never touches the strategy. */
+  private checkProfitAlert(
+    strategyId: number,
+    performance: { pnl: { roi: { toString(): string }; netPnL: { toString(): string } } },
+  ): void {
+    const entry = this.profitAlerts.get(strategyId);
+    if (!entry || !this.onProfitAlert) return;
+    try {
+      const roi = Number(performance.pnl.roi.toString());
+      const pnl = Number(performance.pnl.netPnL.toString());
+      const triggers = evaluateStrategyAlert(
+        entry.cfg,
+        { roi, pnl },
+        entry.state,
+        Date.now(),
+      );
+      for (const t of triggers) {
+        Promise.resolve(
+          this.onProfitAlert(
+            { id: strategyId, name: entry.name, symbol: entry.symbol },
+            t,
+          ),
+        ).catch((e) => this.logger.error('Profit alert push failed', e as Error));
+      }
+    } catch (e) {
+      this.logger.error('Profit alert evaluation failed', e as Error);
     }
   }
 
@@ -310,6 +359,16 @@ export class StrategyManager {
         name: engineName,
         instance: strategy,
       });
+
+      // Profit alert config (NULL/empty => disabled)
+      if (hasStrategyAlert(dbStrategy.profitAlert)) {
+        this.profitAlerts.set(strategyId, {
+          cfg: dbStrategy.profitAlert as StrategyProfitAlertConfig,
+          state: {},
+          name: dbStrategy.name,
+          symbol: dbStrategy.normalizedSymbol || dbStrategy.symbol,
+        });
+      }
 
       // Initialize metrics
       this.strategyMetrics.set(strategyId, {
@@ -352,6 +411,7 @@ export class StrategyManager {
       // Remove from local tracking
       this.strategies.delete(strategyId);
       this.strategyMetrics.delete(strategyId);
+      this.profitAlerts.delete(strategyId);
 
       this.logger.debug(`❌ Removed strategy: ${strategy.name} (ID: ${strategyId})`);
     } catch (error) {

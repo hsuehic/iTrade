@@ -22,6 +22,7 @@ import { OrderTracker } from './integration/helpers/order-tracker';
 import { BalanceTracker } from './integration/helpers/balance-tracker';
 import { PositionTracker } from './integration/helpers/position-tracker';
 import { PushNotificationService } from './services/push-notification-service';
+import { AccountProfitAlertWatcher } from './services/account-profit-alert-watcher';
 import { CryptoUtils } from '@itrade/utils/CryptoUtils';
 import { silentLogger } from './utils/silent-logger';
 
@@ -34,6 +35,7 @@ export class BotInstance {
   private balanceTracker: BalanceTracker;
   private positionTracker: PositionTracker;
   private pushNotificationService: PushNotificationService;
+  private accountProfitAlertWatcher: AccountProfitAlertWatcher;
   private pollingService: AccountPollingService;
   private readonly pollingConfig: {
     pollingInterval: number;
@@ -91,6 +93,16 @@ export class BotInstance {
       dataManager,
       silentLogger,
       userId,
+      (strategy, t) =>
+        this.pushNotificationService.notifyStrategyProfitAlert({
+          strategyId: strategy.id,
+          strategyName: strategy.name,
+          symbol: strategy.symbol,
+          metric: t.metric,
+          direction: t.direction,
+          threshold: t.threshold,
+          value: t.value,
+        }),
     );
 
     this.pollingConfig = {
@@ -104,6 +116,14 @@ export class BotInstance {
 
     this.pollingService = new AccountPollingService(this.pollingConfig, silentLogger);
     this.pollingService.setDataManager(dataManager);
+
+    this.accountProfitAlertWatcher = new AccountProfitAlertWatcher(
+      userId,
+      dataManager,
+      this.pushNotificationService,
+      logger,
+      BotInstance.parseInterval(process.env.ACCOUNT_ALERT_INTERVAL_MS, 60000),
+    );
 
     this.openOrdersSyncInterval = BotInstance.parseInterval(
       process.env.OPEN_ORDERS_SYNC_INTERVAL,
@@ -207,6 +227,7 @@ export class BotInstance {
     await this.pollingService.start();
     await this.syncOpenOrders();
     this.startOpenOrdersSync();
+    this.accountProfitAlertWatcher.start();
     this.isRunning = true;
   }
 
@@ -214,6 +235,7 @@ export class BotInstance {
     if (!this.isRunning) return;
 
     this.stopOpenOrdersSync();
+    this.accountProfitAlertWatcher.stop();
 
     // Stop Strategy Manager
     await this.strategyManager.stop();

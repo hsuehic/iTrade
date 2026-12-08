@@ -1,7 +1,12 @@
 import { DataSource, Repository } from 'typeorm';
 import { normalizeSymbol, detectMarketType } from '@itrade/utils';
 
-import { StrategyEntity, StrategyStatus, MarketType } from '../entities/Strategy';
+import {
+  StrategyEntity,
+  StrategyStatus,
+  MarketType,
+  type StrategyProfitAlertConfig,
+} from '../entities/Strategy';
 import { StrategyPerformanceEntity } from '../entities/StrategyPerformance';
 
 export type AdminStrategySortKey =
@@ -78,6 +83,7 @@ export class StrategyRepository {
     parameters?: Record<string, unknown>;
     initialDataConfig?: Record<string, unknown>;
     subscription?: Record<string, unknown>;
+    profitAlert?: StrategyProfitAlertConfig | null;
     userId: string;
   }): Promise<StrategyEntity> {
     // Automatically compute normalizedSymbol and marketType if symbol and exchange are provided
@@ -103,6 +109,7 @@ export class StrategyRepository {
       parameters: data.parameters,
       initialDataConfig: data.initialDataConfig,
       subscription: data.subscription,
+      profitAlert: data.profitAlert ?? undefined,
       userId: data.userId,
     } as Parameters<Repository<StrategyEntity>['insert']>[0]);
 

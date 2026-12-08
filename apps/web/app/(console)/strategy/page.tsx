@@ -4,7 +4,8 @@ import { useState, useEffect, useCallback, useMemo } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useTranslations } from 'next-intl';
 import { toast } from 'sonner';
-import type { StrategyEntity } from '@itrade/data-manager';
+import type { StrategyEntity, StrategyProfitAlertConfig } from '@itrade/data-manager';
+import { ProfitAlertForm } from '@/components/strategy/ProfitAlertForm';
 import {
   IconPlus,
   IconPlayerPlay,
@@ -165,6 +166,7 @@ export default function StrategyPage() {
     parameters: string;
     initialDataConfig: InitialDataConfig;
     subscription: SubscriptionConfig;
+    profitAlert: StrategyProfitAlertConfig | null;
   }>({
     name: '',
     description: '',
@@ -178,6 +180,7 @@ export default function StrategyPage() {
     ),
     initialDataConfig: {},
     subscription: {},
+    profitAlert: null,
   });
 
   const [useMultipleExchanges, setUseMultipleExchanges] = useState(false);
@@ -272,6 +275,11 @@ export default function StrategyPage() {
       label: t('steps.subscriptions.label'),
       description: t('steps.subscriptions.description'),
     },
+    {
+      id: 'profit-alert',
+      label: t('steps.profitAlert.label'),
+      description: t('steps.profitAlert.description'),
+    },
   ];
 
   // Check if strategy name is available
@@ -339,6 +347,8 @@ export default function StrategyPage() {
         return true;
       case 3: // Subscriptions (optional)
         return true;
+      case 4: // Profit alert (optional)
+        return true;
       default:
         return false;
     }
@@ -360,8 +370,8 @@ export default function StrategyPage() {
 
   // Handle submit button enabling with delay on step 4
   useEffect(() => {
-    if (currentStep === 3) {
-      // Step 4 (index 3) - disable submit initially, enable after 5 seconds
+    if (currentStep === steps.length - 1) {
+      // Last step - disable submit initially, enable after 5 seconds
       setCanSubmit(false);
       const timer = setTimeout(() => {
         setCanSubmit(true);
@@ -372,7 +382,7 @@ export default function StrategyPage() {
       // Other steps - disable submit button
       setCanSubmit(false);
     }
-  }, [currentStep]);
+  }, [currentStep, steps.length]);
 
   const fetchStrategies = useCallback(async () => {
     try {
@@ -561,6 +571,7 @@ export default function StrategyPage() {
       parameters: JSON.stringify(strategy.parameters || {}, null, 2),
       initialDataConfig: strategy.initialDataConfig || {},
       subscription: strategy.subscription || {},
+      profitAlert: strategy.profitAlert ?? null,
     });
     setIsEditing(true);
     setEditingId(strategy.id);
@@ -578,6 +589,7 @@ export default function StrategyPage() {
       parameters: JSON.stringify(getDefaultParametersForType(defaultType), null, 2),
       initialDataConfig: {},
       subscription: {},
+      profitAlert: null,
     });
     setIsEditing(false);
     setEditingId(null);
@@ -1304,6 +1316,17 @@ export default function StrategyPage() {
                                 });
                               }}
                               requirements={subscriptionRequirements}
+                            />
+                          </div>
+                        )}
+
+                        {currentStep === 4 && (
+                          <div className="space-y-4 mt-4">
+                            <ProfitAlertForm
+                              value={formData.profitAlert}
+                              onChange={(profitAlert) =>
+                                setFormData({ ...formData, profitAlert })
+                              }
                             />
                           </div>
                         )}

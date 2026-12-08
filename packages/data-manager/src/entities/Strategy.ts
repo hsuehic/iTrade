@@ -19,6 +19,20 @@ import type { DryRunSessionEntity } from './DryRunSession';
 import type { BacktestResultEntity } from './BacktestResult';
 import type { StrategyPerformanceEntity } from './StrategyPerformance';
 
+/**
+ * Strategy profit alert thresholds. Every field is optional; an unset/null
+ * field is disabled. roi* are in percent (e.g. 10 = +10%), pnl* are absolute
+ * amounts in the quote currency. "Up" thresholds are positive, "down" negative.
+ */
+export interface StrategyProfitAlertConfig {
+  roiUp?: number | null;
+  roiDown?: number | null;
+  pnlUp?: number | null;
+  pnlDown?: number | null;
+  /** Minimum minutes between repeat pushes of the same threshold (default 60). */
+  cooldownMin?: number | null;
+}
+
 export enum StrategyStatus {
   ACTIVE = 'active',
   STOPPED = 'stopped',
@@ -113,6 +127,13 @@ export class StrategyEntity {
   orders?: OrderEntity[];
   dryRunSessions?: DryRunSessionEntity[];
   backtestResults?: BacktestResultEntity[];
+
+  /**
+   * Optional profit alert config (JSONB). NULL/empty => no alerts.
+   * Loaded by the console when the strategy starts (changes need stop/start).
+   */
+  @Column({ type: 'jsonb', nullable: true })
+  profitAlert?: StrategyProfitAlertConfig | null;
 
   @Column({ type: 'text', nullable: true })
   errorMessage?: string;

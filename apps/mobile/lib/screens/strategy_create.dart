@@ -31,12 +31,13 @@ class StrategyCreateScreen extends StatefulWidget {
 // ─────────────────────────────────────────────────────────────────────────────
 // Step constants
 // ─────────────────────────────────────────────────────────────────────────────
-const int _kTotalSteps = 4;
+const int _kTotalSteps = 5;
 const List<String> _kStepTitles = [
   'Basic Info',
   'Parameters',
   'Initial Data',
   'Subscriptions',
+  'Profit Alert',
 ];
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -70,6 +71,13 @@ class _StrategyCreateScreenState extends State<StrategyCreateScreen> {
   final _nameController = TextEditingController();
   final _symbolController = TextEditingController();
   final _descriptionController = TextEditingController();
+
+  // ── Step 4 – Profit Alert (optional; all empty => disabled) ───────────────
+  final _alertRoiUpController = TextEditingController();
+  final _alertRoiDownController = TextEditingController();
+  final _alertPnlUpController = TextEditingController();
+  final _alertPnlDownController = TextEditingController();
+  final _alertCooldownController = TextEditingController();
   String _selectedExchange = '';
   String? _selectedType;
   List<StrategyConfigInfo> _strategyTypes = [];
@@ -142,6 +150,11 @@ class _StrategyCreateScreenState extends State<StrategyCreateScreen> {
     _nameController.dispose();
     _symbolController.dispose();
     _descriptionController.dispose();
+    _alertRoiUpController.dispose();
+    _alertRoiDownController.dispose();
+    _alertPnlUpController.dispose();
+    _alertPnlDownController.dispose();
+    _alertCooldownController.dispose();
     _parametersController.dispose();
     super.dispose();
   }
@@ -159,6 +172,15 @@ class _StrategyCreateScreenState extends State<StrategyCreateScreen> {
     // stored `symbol` keeps a perpetual strategy perpetual when re-saved.
     _symbolController.text = s.symbol ?? s.normalizedSymbol ?? '';
     _descriptionController.text = s.description ?? '';
+    final pa = s.profitAlert;
+    if (pa != null) {
+      String fmt(dynamic v) => v == null ? '' : v.toString();
+      _alertRoiUpController.text = fmt(pa['roiUp']);
+      _alertRoiDownController.text = fmt(pa['roiDown']);
+      _alertPnlUpController.text = fmt(pa['pnlUp']);
+      _alertPnlDownController.text = fmt(pa['pnlDown']);
+      _alertCooldownController.text = fmt(pa['cooldownMin']);
+    }
     _selectedExchange = s.exchange ?? '';
     _selectedType = s.type;
     // The dynamic form merges the type defaults with the saved parameters
@@ -702,6 +724,7 @@ class _StrategyCreateScreenState extends State<StrategyCreateScreen> {
 
     final initialDataConfig = _buildInitialDataConfig();
     final subscription = _buildSubscriptionConfig();
+    final profitAlert = _buildProfitAlertConfig();
 
     try {
       Strategy? result;
@@ -718,6 +741,8 @@ class _StrategyCreateScreenState extends State<StrategyCreateScreen> {
           parameters: parameters,
           initialDataConfig: initialDataConfig,
           subscription: subscription,
+          updateProfitAlert: true,
+          profitAlert: profitAlert,
         );
       } else {
         result = await _strategyService.createStrategy(
@@ -731,6 +756,7 @@ class _StrategyCreateScreenState extends State<StrategyCreateScreen> {
           parameters: parameters,
           initialDataConfig: initialDataConfig,
           subscription: subscription,
+          profitAlert: profitAlert,
         );
       }
 
@@ -856,6 +882,7 @@ class _StrategyCreateScreenState extends State<StrategyCreateScreen> {
                     _buildStep1Parameters(),
                     _buildStep2InitialData(),
                     _buildStep3Subscriptions(),
+                    _buildStep4ProfitAlert(),
                   ],
                 ),
               ),
@@ -1529,6 +1556,80 @@ class _StrategyCreateScreenState extends State<StrategyCreateScreen> {
   // ─────────────────────────────────────────────────────────────────────────
   // Step 3 – Subscription Config
   // ─────────────────────────────────────────────────────────────────────────
+
+  /// Builds the profitAlert payload; returns null when every threshold is empty
+  /// (alerts disabled).
+  Map<String, dynamic>? _buildProfitAlertConfig() {
+    final out = <String, dynamic>{};
+    void put(String key, TextEditingController c) {
+      final v = double.tryParse(c.text.trim());
+      if (v != null) out[key] = v;
+    }
+
+    put('roiUp', _alertRoiUpController);
+    put('roiDown', _alertRoiDownController);
+    put('pnlUp', _alertPnlUpController);
+    put('pnlDown', _alertPnlDownController);
+    if (out.isEmpty) return null;
+    final cd = double.tryParse(_alertCooldownController.text.trim());
+    if (cd != null && cd >= 0) out['cooldownMin'] = cd;
+    return out;
+  }
+
+  Widget _alertField(String label, TextEditingController c, String hint) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: TextField(
+        controller: c,
+        keyboardType: const TextInputType.numberWithOptions(
+          decimal: true,
+          signed: true,
+        ),
+        decoration: InputDecoration(
+          labelText: label,
+          hintText: hint,
+          border: const OutlineInputBorder(),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildStep4ProfitAlert() {
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _StepHeader(
+            step: 5,
+            title: 'Profit Alert',
+            subtitle:
+                'Push when ROI or PnL reaches a threshold (optional). '
+                'Leave all empty to disable.',
+          ),
+          const SizedBox(height: 16),
+          _alertField('ROI rises to (%)', _alertRoiUpController, '10'),
+          _alertField('ROI falls to (%)', _alertRoiDownController, '-5'),
+          _alertField('PnL rises to (amount)', _alertPnlUpController, '500'),
+          _alertField('PnL falls to (amount)', _alertPnlDownController, '-200'),
+          _alertField(
+            'Repeat cooldown (minutes, default 60)',
+            _alertCooldownController,
+            '60',
+          ),
+          Text(
+            'Each threshold notifies once when crossed and re-arms after the '
+            'value returns inside it. Notification only — the strategy is '
+            'never stopped automatically. Changes apply the next time the '
+            'strategy starts.',
+            style: Theme.of(
+              context,
+            ).textTheme.bodySmall?.copyWith(color: Theme.of(context).hintColor),
+          ),
+        ],
+      ),
+    );
+  }
 
   Widget _buildStep3Subscriptions() {
     final req = _currentConfig?.subscriptionRequirements;

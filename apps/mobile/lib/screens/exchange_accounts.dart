@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import '../design/tokens/color.dart';
 import '../services/account_service.dart';
+import 'account_alerts.dart';
 import 'account_form.dart';
 import '../widgets/copy_text.dart';
 
@@ -121,6 +122,18 @@ class _ExchangeAccountsScreenState extends State<ExchangeAccountsScreen> {
         elevation: 0,
         surfaceTintColor: Colors.transparent,
         backgroundColor: Theme.of(context).scaffoldBackgroundColor,
+        actions: [
+          IconButton(
+            tooltip: 'Profit alerts',
+            icon: const Icon(Icons.notifications_active_outlined),
+            onPressed: () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const AccountAlertsScreen()),
+              );
+            },
+          ),
+        ],
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())

@@ -633,6 +633,41 @@
         "saveFailed": "Failed to save account",
         "verifyFailed": "Credential verification failed — account was not saved"
       }
+    },
+    "alerts": {
+      "title": "Profit Alerts",
+      "description": "Get a push notification when your account ROI or PnL reaches a threshold. Windows use UTC calendar periods; deposits and withdrawals are excluded.",
+      "allAccounts": "All accounts",
+      "add": "Add alert",
+      "delete": "Delete",
+      "enabled": "Enabled",
+      "empty": "No alerts yet.",
+      "fields": {
+        "account": "Account",
+        "window": "Period",
+        "metric": "Metric",
+        "direction": "Trigger",
+        "threshold": "Threshold"
+      },
+      "window": {
+        "day": "Daily",
+        "month": "Monthly",
+        "year": "Yearly"
+      },
+      "metric": {
+        "roi": "ROI",
+        "pnl": "PnL"
+      },
+      "direction": {
+        "up": "rises to",
+        "down": "falls to"
+      },
+      "hint": "Each alert fires once per period (UTC) and re-arms at the start of the next period. Use a negative threshold for losses.",
+      "errors": {
+        "load": "Failed to load alerts",
+        "save": "Failed to save alert",
+        "threshold": "Enter a valid threshold"
+      }
     }
   },
   "settings": {
@@ -1782,6 +1817,10 @@
       "subscriptions": {
         "label": "Subscriptions",
         "description": "Real-time data that for analysis (optional)"
+      },
+      "profitAlert": {
+        "label": "Profit Alert",
+        "description": "Push when ROI or PnL hits a threshold (optional)"
       }
     },
     "config": {
@@ -1938,6 +1977,17 @@
       "showing": "Showing {start} to {end} of {total}",
       "perPage": "{count} / page",
       "page": "Page {current} of {total}"
+    },
+    "profitAlert": {
+      "description": "Get a push notification when this strategy's ROI (%) or net PnL crosses a threshold. Leave all fields empty to disable. Notifications only — the strategy is never stopped automatically.",
+      "fields": {
+        "roiUp": "ROI rises to (%)",
+        "roiDown": "ROI falls to (%)",
+        "pnlUp": "PnL rises to (amount)",
+        "pnlDown": "PnL falls to (amount)",
+        "cooldownMin": "Repeat cooldown (minutes)"
+      },
+      "hint": "Each threshold notifies once when crossed and re-arms after the value returns inside the threshold. Changes take effect the next time the strategy starts."
     }
   },
   "orders": {

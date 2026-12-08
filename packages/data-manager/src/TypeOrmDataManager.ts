@@ -48,6 +48,8 @@ import { AccountSnapshotEntity } from './entities/AccountSnapshot';
 import { EmailPreferencesEntity } from './entities/EmailPreferences';
 import { PushDeviceEntity } from './entities/PushDevice';
 import { PushNotificationLogEntity } from './entities/PushNotificationLog';
+import type { StrategyProfitAlertConfig } from './entities/Strategy';
+import { AccountProfitAlertEntity } from './entities/AccountProfitAlert';
 import { User } from './entities/User';
 import { Account } from './entities/Account';
 import { Session } from './entities/Session';
@@ -142,6 +144,7 @@ export const EntityMap: Record<string, Function | EntitySchema<unknown>> = {
   email_preferences: EmailPreferencesEntity,
   push_devices: PushDeviceEntity,
   push_notification_logs: PushNotificationLogEntity,
+  account_profit_alerts: AccountProfitAlertEntity,
   app_settings: AppSettingEntity,
   help_articles: HelpArticleEntity,
   transfers: TransferEntity,
@@ -1211,6 +1214,7 @@ export class TypeOrmDataManager implements IDataManager {
     parameters?: Record<string, unknown>;
     initialDataConfig?: Record<string, unknown>;
     subscription?: Record<string, unknown>;
+    profitAlert?: StrategyProfitAlertConfig | null;
     userId: string;
   }): Promise<StrategyEntity> {
     this.ensureInitialized();
