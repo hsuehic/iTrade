@@ -11,6 +11,7 @@ class AccountAlertRule {
   final double threshold;
   final String window; // 'day' | 'month' | 'year'
   final bool enabled;
+  final int? cooldownMin; // null => once per window
 
   const AccountAlertRule({
     required this.id,
@@ -20,6 +21,7 @@ class AccountAlertRule {
     required this.threshold,
     required this.window,
     required this.enabled,
+    this.cooldownMin,
   });
 
   factory AccountAlertRule.fromJson(Map<String, dynamic> json) {
@@ -31,6 +33,7 @@ class AccountAlertRule {
       threshold: (json['threshold'] as num).toDouble(),
       window: json['window'] as String? ?? 'month',
       enabled: json['enabled'] as bool? ?? true,
+      cooldownMin: (json['cooldownMin'] as num?)?.toInt(),
     );
   }
 }
@@ -60,6 +63,7 @@ class AccountAlertService {
     required double threshold,
     String window = 'month',
     int? accountInfoId,
+    int? cooldownMin, // null => once per window
   }) async {
     final Response response = await _apiClient.postJson(
       '/api/account-alerts',
@@ -69,6 +73,7 @@ class AccountAlertService {
         'threshold': threshold,
         'window': window,
         'accountInfoId': accountInfoId,
+        'cooldownMin': cooldownMin,
       },
     );
     return response.statusCode == 201;

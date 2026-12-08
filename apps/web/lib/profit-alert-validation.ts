@@ -37,6 +37,8 @@ export interface AccountAlertInput {
   threshold: number;
   window: 'day' | 'month' | 'year';
   enabled: boolean;
+  /** null/omitted => once per window; number => repeat cooldown (minutes). */
+  cooldownMin?: number | null;
 }
 
 /** Validate a create/update payload; `partial` allows omitted fields (PATCH). */
@@ -81,6 +83,16 @@ export function parseAccountAlert(
         return { ok: false, error: 'accountInfoId must be an integer or null' };
       }
       v.accountInfoId = n;
+    }
+  }
+  if (b.cooldownMin !== undefined) {
+    if (b.cooldownMin === null || b.cooldownMin === '') v.cooldownMin = null;
+    else {
+      const n = toNum(b.cooldownMin);
+      if (n === null || n < 0) {
+        return { ok: false, error: 'cooldownMin must be a non-negative number or empty' };
+      }
+      v.cooldownMin = Math.round(n) === 0 ? null : Math.round(n);
     }
   }
   if (b.enabled !== undefined) v.enabled = Boolean(b.enabled);

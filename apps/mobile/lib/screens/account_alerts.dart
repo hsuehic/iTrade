@@ -15,6 +15,7 @@ class AccountAlertsScreen extends StatefulWidget {
 class _AccountAlertsScreenState extends State<AccountAlertsScreen> {
   final _alerts = AccountAlertService.instance;
   final _thresholdController = TextEditingController();
+  final _cooldownController = TextEditingController();
 
   List<AccountAlertRule> _rules = [];
   List<ExchangeAccount> _accounts = [];
@@ -35,6 +36,7 @@ class _AccountAlertsScreenState extends State<AccountAlertsScreen> {
   @override
   void dispose() {
     _thresholdController.dispose();
+    _cooldownController.dispose();
     super.dispose();
   }
 
@@ -74,11 +76,13 @@ class _AccountAlertsScreenState extends State<AccountAlertsScreen> {
         threshold: value,
         window: _window,
         accountInfoId: _accountId,
+        cooldownMin: int.tryParse(_cooldownController.text.trim()),
       );
       if (!ok) {
         _toast('Failed to save alert');
       } else {
         _thresholdController.clear();
+        _cooldownController.clear();
         await _load();
       }
     } catch (_) {
@@ -121,7 +125,8 @@ class _AccountAlertsScreenState extends State<AccountAlertsScreen> {
     final metric = r.metric == 'roi' ? 'ROI' : 'PnL';
     final dir = r.direction == 'up' ? 'rises to' : 'falls to';
     final value = r.metric == 'roi' ? '${r.threshold}%' : '${r.threshold}';
-    return '$who · $win · $metric $dir $value';
+    final repeat = r.cooldownMin == null ? '' : ' · repeat every ${r.cooldownMin} min';
+    return '$who · $win · $metric $dir $value$repeat';
   }
 
   Widget _dropdown<T>({
@@ -235,6 +240,18 @@ class _AccountAlertsScreenState extends State<AccountAlertsScreen> {
                           ? 'Threshold (%)'
                           : 'Threshold (amount)',
                       border: const OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: TextField(
+                    controller: _cooldownController,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: 'Repeat cooldown (minutes, optional)',
+                      helperText: 'Empty = notify once per period',
+                      border: OutlineInputBorder(),
                     ),
                   ),
                 ),

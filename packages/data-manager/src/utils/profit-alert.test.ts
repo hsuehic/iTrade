@@ -4,6 +4,7 @@ import {
   evaluateStrategyAlert,
   netDepositsInWindow,
   shouldFireAccountAlert,
+  evaluateAccountAlert,
   windowPeriodKey,
   windowStartUtc,
   type StrategyAlertState,
@@ -167,5 +168,47 @@ describe('threshold is a magnitude (sign-insensitive)', () => {
     evaluateStrategyAlert({ roiDown: 5 }, { roi: 0, pnl: 0 }, s, 0);
     expect(evaluateStrategyAlert({ roiDown: 5 }, { roi: -4, pnl: 0 }, s, MIN)).toEqual([]);
     expect(evaluateStrategyAlert({ roiDown: 5 }, { roi: -5.5, pnl: 0 }, s, 2 * MIN)).toHaveLength(1);
+  });
+});
+
+describe('evaluateAccountAlert cooldown', () => {
+  const base = {
+    metric: 'roi' as const,
+    direction: 'down' as const,
+    threshold: 25,
+    periodKey: '2026-12',
+  };
+  it('no cooldown: once per window, never repeats', () => {
+    const a = evaluateAccountAlert({ ...base, value: -26, nowMs: 0 });
+    expect(a.fire).toBe(true);
+    const b = evaluateAccountAlert({
+      ...base, value: -30, nowMs: 999 * MIN, lastTriggeredPeriod: '2026-12',
+    });
+    expect(b.fire).toBe(false);
+    const c = evaluateAccountAlert({ ...base, value: -30, nowMs: 0, cooldownMin: 0, lastTriggeredPeriod: '2026-12' });
+    expect(c.fire).toBe(false);
+  });
+  it('cooldown: fires once while staying breached', () => {
+    const a = evaluateAccountAlert({ ...base, value: -26, cooldownMin: 30, nowMs: 100 * MIN });
+    expect(a).toEqual({ fire: true, armed: false });
+    const b = evaluateAccountAlert({
+      ...base, value: -27, cooldownMin: 30, armed: false,
+      lastTriggeredAt: new Date(100 * MIN), nowMs: 500 * MIN,
+    });
+    expect(b.fire).toBe(false);
+  });
+  it('cooldown: re-arms on recovery, respects cooldown, then fires again', () => {
+    const rec = evaluateAccountAlert({ ...base, value: -20, cooldownMin: 30, armed: false, nowMs: 110 * MIN });
+    expect(rec).toEqual({ fire: false, armed: true });
+    const tooSoon = evaluateAccountAlert({
+      ...base, value: -26, cooldownMin: 30, armed: true,
+      lastTriggeredAt: new Date(100 * MIN), nowMs: 120 * MIN,
+    });
+    expect(tooSoon.fire).toBe(false);
+    const ok = evaluateAccountAlert({
+      ...base, value: -26, cooldownMin: 30, armed: true,
+      lastTriggeredAt: new Date(100 * MIN), nowMs: 131 * MIN,
+    });
+    expect(ok).toEqual({ fire: true, armed: false });
   });
 });

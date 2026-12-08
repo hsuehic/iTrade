@@ -66,4 +66,14 @@ describe('parseAccountAlert', () => {
       value: { accountInfoId: null },
     });
   });
+
+  it('cooldownMin: empty/0 => null, positive kept, negative rejected', () => {
+    const ok = (c: unknown) =>
+      parseAccountAlert({ metric: 'roi', direction: 'down', threshold: 25, cooldownMin: c });
+    expect(ok(undefined)).toMatchObject({ ok: true });
+    expect(ok('')).toMatchObject({ ok: true, value: { cooldownMin: null } });
+    expect(ok(0)).toMatchObject({ ok: true, value: { cooldownMin: null } });
+    expect(ok(30)).toMatchObject({ ok: true, value: { cooldownMin: 30 } });
+    expect(ok(-5).ok).toBe(false);
+  });
 });

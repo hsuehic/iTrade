@@ -35,6 +35,7 @@ interface AlertRule {
   threshold: number;
   window: Window;
   enabled: boolean;
+  cooldownMin?: number | null;
 }
 
 export interface AlertAccount {
@@ -54,6 +55,7 @@ export function AccountAlertsCard({ accounts }: { accounts: AlertAccount[] }) {
   const [threshold, setThreshold] = useState('');
   const [window_, setWindow] = useState<Window>('month'); // default: month
   const [account, setAccount] = useState<string>('all');
+  const [cooldown, setCooldown] = useState(''); // empty => once per period
 
   const load = useCallback(async () => {
     try {
@@ -88,10 +90,12 @@ export function AccountAlertsCard({ accounts }: { accounts: AlertAccount[] }) {
           threshold: n,
           window: window_,
           accountInfoId: account === 'all' ? null : Number(account),
+          cooldownMin: cooldown.trim() === '' ? null : Number(cooldown),
         }),
       });
       if (!res.ok) throw new Error((await res.json()).error);
       setThreshold('');
+      setCooldown('');
       await load();
     } catch (e) {
       toast.error(e instanceof Error && e.message ? e.message : t('errors.save'));
@@ -125,9 +129,10 @@ export function AccountAlertsCard({ accounts }: { accounts: AlertAccount[] }) {
         `#${r.accountInfoId}`)
       : t('allAccounts');
     const value = r.metric === 'roi' ? `${r.threshold}%` : String(r.threshold);
+    const repeat = r.cooldownMin ? ` · ${t('repeatEvery', { min: r.cooldownMin })}` : '';
     return `${who} · ${t(`window.${r.window}`)} · ${t(`metric.${r.metric}`)} ${t(
       `direction.${r.direction}`,
-    )} ${value}`;
+    )} ${value}${repeat}`;
   };
 
   return (
@@ -137,7 +142,7 @@ export function AccountAlertsCard({ accounts }: { accounts: AlertAccount[] }) {
         <CardDescription>{t('description')}</CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
-        <div className="grid gap-3 sm:grid-cols-6">
+        <div className="grid gap-3 sm:grid-cols-7">
           <div className="space-y-1.5">
             <Label>{t('fields.account')}</Label>
             <Select value={account} onValueChange={setAccount}>
@@ -201,6 +206,16 @@ export function AccountAlertsCard({ accounts }: { accounts: AlertAccount[] }) {
               placeholder={metric === 'roi' ? '5' : '500'}
               value={threshold}
               onChange={(e) => setThreshold(e.target.value)}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label>{t('fields.cooldownMin')}</Label>
+            <Input
+              type="number"
+              min={0}
+              placeholder={t('cooldownPlaceholder')}
+              value={cooldown}
+              onChange={(e) => setCooldown(e.target.value)}
             />
           </div>
           <div className="flex items-end">

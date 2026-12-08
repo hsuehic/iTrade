@@ -4,7 +4,7 @@ import {
   TypeOrmDataManager,
   computeAccountReturn,
   netDepositsInWindow,
-  shouldFireAccountAlert,
+  evaluateAccountAlert,
   windowPeriodKey,
   windowStartUtc,
   type AccountWindow,
@@ -76,7 +76,8 @@ export class AccountProfitAlertWatcher {
         try {
           const w = rule.window as AccountWindow;
           const periodKey = windowPeriodKey(w, now);
-          if (rule.lastTriggeredPeriod === periodKey) continue;
+          const cooldownMode = (rule.cooldownMin ?? 0) > 0;
+          if (!cooldownMode && rule.lastTriggeredPeriod === periodKey) continue;
 
           const scoped = rule.accountInfoId
             ? accounts.filter((a) => a.id === rule.accountInfoId)
@@ -100,23 +101,28 @@ export class AccountProfitAlertWatcher {
           const { pnl, roi } = computeAccountReturn(current, baseline, net);
           const value = rule.metric === 'roi' ? roi : pnl;
 
-          if (
-            !shouldFireAccountAlert({
-              metric: rule.metric,
-              direction: rule.direction,
-              threshold: rule.threshold,
-              value,
-              lastTriggeredPeriod: rule.lastTriggeredPeriod,
-              periodKey,
-            })
-          ) {
-            continue;
+          const decision = evaluateAccountAlert({
+            metric: rule.metric,
+            direction: rule.direction,
+            threshold: rule.threshold,
+            value,
+            cooldownMin: rule.cooldownMin,
+            armed: rule.armed,
+            lastTriggeredAt: rule.lastTriggeredAt,
+            lastTriggeredPeriod: rule.lastTriggeredPeriod,
+            periodKey,
+            nowMs: now.getTime(),
+          });
+          if (cooldownMode && decision.armed !== rule.armed && !decision.fire) {
+            await repo.update(rule.id, { armed: decision.armed });
           }
+          if (!decision.fire) continue;
 
           // Mark first so a push failure can't cause a repeat storm.
           await repo.update(rule.id, {
             lastTriggeredPeriod: periodKey,
             lastTriggeredAt: now,
+            armed: decision.armed,
           });
           await this.push.notifyAccountProfitAlert(this.userId, {
             ruleId: rule.id,

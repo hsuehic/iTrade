@@ -47,6 +47,18 @@ export class AccountProfitAlertEntity {
   @Column({ type: 'boolean', default: true })
   enabled!: boolean;
 
+  /**
+   * Optional repeat cooldown in minutes. NULL/0 => fire once per window.
+   * When set, the rule may fire repeatedly within a window after the value
+   * recovers (re-arm) and the cooldown has elapsed.
+   */
+  @Column({ type: 'integer', nullable: true })
+  cooldownMin?: number | null;
+
+  /** Cooldown mode only: false after firing until the value recovers. */
+  @Column({ type: 'boolean', default: true })
+  armed!: boolean;
+
   /** Period key (e.g. "2026-12") in which this rule last fired; one push per period. */
   @Column({ type: 'varchar', length: 16, nullable: true })
   lastTriggeredPeriod?: string | null;

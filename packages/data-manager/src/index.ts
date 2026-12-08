@@ -128,6 +128,7 @@ export {
   netDepositsInWindow,
   computeAccountReturn,
   shouldFireAccountAlert,
+  evaluateAccountAlert,
 } from './utils/profit-alert';
 export type {
   StrategyAlertKey,

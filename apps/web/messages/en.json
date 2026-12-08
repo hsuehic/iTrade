@@ -647,7 +647,8 @@
         "window": "Period",
         "metric": "Metric",
         "direction": "Trigger",
-        "threshold": "Threshold"
+        "threshold": "Threshold",
+        "cooldownMin": "Repeat cooldown (min)"
       },
       "window": {
         "day": "Daily",
@@ -662,12 +663,14 @@
         "up": "rises to",
         "down": "falls to"
       },
-      "hint": "Each alert fires once per period (UTC) and re-arms at the start of the next period. Enter the size of the move, e.g. falls to 25% means ROI at or below -25%.",
+      "hint": "By default each alert fires once per period (UTC). Set a cooldown to be notified again, after the value recovers and the cooldown passes. Enter the size of the move, e.g. falls to 25% means ROI at or below -25%.",
       "errors": {
         "load": "Failed to load alerts",
         "save": "Failed to save alert",
         "threshold": "Enter a valid threshold"
-      }
+      },
+      "cooldownPlaceholder": "Empty = once",
+      "repeatEvery": "repeat every {min} min"
     }
   },
   "settings": {

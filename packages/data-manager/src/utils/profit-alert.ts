@@ -164,7 +164,43 @@ export function computeAccountReturn(
   return { pnl, roi };
 }
 
-/** Whether an account rule should fire now (one push per rule per window). */
+/**
+ * Decide whether an account rule fires now.
+ *
+ * - No cooldown (null/0): fires at most once per window (period key).
+ * - With cooldown: fires on breach while armed and at least `cooldownMin`
+ *   minutes after the last push; after firing it disarms and re-arms only when
+ *   the value returns inside the threshold. Can fire repeatedly in one window.
+ * Returns the new `armed` state to persist.
+ */
+export function evaluateAccountAlert(params: {
+  metric: 'roi' | 'pnl';
+  direction: 'up' | 'down';
+  threshold: number;
+  value: number;
+  cooldownMin?: number | null;
+  armed?: boolean | null;
+  lastTriggeredAt?: Date | null;
+  lastTriggeredPeriod?: string | null;
+  periodKey: string;
+  nowMs: number;
+}): { fire: boolean; armed: boolean } {
+  const isBreached = breached(params.direction, params.value, params.threshold);
+  const cooldownMin = num(params.cooldownMin);
+  const armed = params.armed ?? true;
+  if (cooldownMin === null || cooldownMin <= 0) {
+    return {
+      fire: isBreached && params.lastTriggeredPeriod !== params.periodKey,
+      armed,
+    };
+  }
+  if (!isBreached) return { fire: false, armed: true };
+  const last = params.lastTriggeredAt ? new Date(params.lastTriggeredAt).getTime() : null;
+  const fire = armed && (last === null || params.nowMs - last >= cooldownMin * 60_000);
+  return { fire, armed: fire ? false : armed };
+}
+
+/** Back-compat: once-per-period check (no cooldown). */
 export function shouldFireAccountAlert(params: {
   metric: 'roi' | 'pnl';
   direction: 'up' | 'down';
@@ -173,6 +209,5 @@ export function shouldFireAccountAlert(params: {
   lastTriggeredPeriod?: string | null;
   periodKey: string;
 }): boolean {
-  if (params.lastTriggeredPeriod === params.periodKey) return false;
-  return breached(params.direction, params.value, params.threshold);
+  return evaluateAccountAlert({ ...params, nowMs: 0 }).fire;
 }
