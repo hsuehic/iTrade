@@ -4990,6 +4990,12 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
     // The new recovery path (R2-C1) now also adds partial-fill SELL orders to
     // this.orders, so they are correctly counted here.
     if (!isReinit) {
+      // The account stream can replay a partially-filled TP into
+      // handleOrderUpdates BEFORE initial data arrives (no gate there), which
+      // already credited its executedQuantity to tpFilledQty. Recompute from
+      // scratch here, otherwise the same fill is counted twice and the TP is
+      // undersized by exactly that amount (strategy 815, 2026-12-08).
+      this.tpFilledQty = new Decimal(0);
       for (const order of this.orders.values()) {
         if (
           order.side === OrderSide.SELL &&

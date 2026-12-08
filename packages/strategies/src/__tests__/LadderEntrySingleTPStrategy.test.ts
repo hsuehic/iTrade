@@ -5140,6 +5140,38 @@ describe('LadderEntrySingleTPStrategy', () => {
       );
     });
 
+    it('restart: replayed partial TP before initial data is not double-counted, so a correct live TP is not replaced (strategy 815)', async () => {
+      const strategy = makeStrategy();
+      const tp = createOrder(
+        'T1DA000001',
+        OrderSide.SELL,
+        OrderStatus.PARTIALLY_FILLED,
+        91.8,
+        0.2,
+        0.05,
+      );
+      // Account stream replays the open TP BEFORE initial data is loaded.
+      await strategy.analyze(createDataUpdate({ orders: [tp] }));
+      const result = await strategy.processInitialData(
+        createInitialData({
+          openOrders: [
+            createOrder('E1DA000002', OrderSide.BUY, OrderStatus.NEW, 85, 0.1, 0),
+            tp,
+          ],
+        }),
+      );
+      const state = strategy.getStrategyState() as unknown as Record<string, string>;
+      expect(parseFloat(state.tpFilledQty)).toBeCloseTo(0.05, 6); // E once, not 2E
+      // Live TP quantity is correct (Q - E) → no cancel / update on restart.
+      const tpSignals = toSignalArray(result).filter(
+        (s) =>
+          isUpdateOrderResult(s) ||
+          s.action === 'cancel' ||
+          (s as StrategyOrderResult).metadata?.signalType === SignalType.TakeProfit,
+      );
+      expect(tpSignals).toHaveLength(0);
+    });
+
     it('keeps the adopted position when the live TP is later cancelled (safety net re-places it)', async () => {
       // The 705 failure mode: after the TP is cancelled (manually, from the
       // app), the strategy used to hold inventory=0/vwap=0 and silently absorb
