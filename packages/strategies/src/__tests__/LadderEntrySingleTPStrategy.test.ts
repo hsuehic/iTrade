@@ -3916,7 +3916,7 @@ describe('LadderEntrySingleTPStrategy', () => {
       expect(cancels.length).toBeGreaterThan(0);
     });
 
-    it('should let one reset through after the cap-pinned skip limit (heartbeat)', async () => {
+    it('should NOT force a same-price reset after the cap-pinned skip window (no heartbeat)', async () => {
       // The bid0-independent cap fallback is a heuristic: bound it, so a spread
       // sitting between bid0 and the cap (where a rebuild WOULD improve the price
       // and the resting buy cannot fill either) can never freeze the ladder.
@@ -3961,18 +3961,14 @@ describe('LadderEntrySingleTPStrategy', () => {
             toSignalArray(skipped).filter((s) => s.action === 'cancel'),
           ).toHaveLength(0);
         }
-        // Once the skip window (4 intervals) has elapsed, one reset re-anchors.
+        // Past the old heartbeat window the reset must STILL be skipped: with
+        // entry 0 pinned at the cap and no fresh bid0 it would only re-place
+        // the identical price.
         Date.now = () => oldNow() + 7 * 60 * 1000;
         const result = await strategy.analyze(createDataUpdate({}));
-        expect(
-          toSignalArray(result).filter((s) => s.action === 'cancel').length,
-        ).toBeGreaterThan(0);
-        // Re-arm invariant: without clearing the streak stamp the window would
-        // stay closed and the fallback would degrade to one reset per interval —
-        // the exact churn this guard exists to prevent.
-        expect(
-          (strategy as unknown as { _capPinnedSkipSince: number })._capPinnedSkipSince,
-        ).toBe(0);
+        expect(toSignalArray(result).filter((s) => s.action === 'cancel')).toHaveLength(
+          0,
+        );
       } finally {
         Date.now = oldNow;
       }

@@ -5697,9 +5697,15 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
       originEntry0Price &&
       originEntry0Price.gt(0) &&
       this.maxEntryPrice.gt(0) &&
-      originEntry0Price.gte(this.maxEntryPrice.mul(new Decimal('0.9999'))) &&
-      this.isCapPinnedSkipWindowOpen()
+      originEntry0Price.gte(this.maxEntryPrice.mul(new Decimal('0.9999')))
     ) {
+      // No heartbeat release: a cap-pinned entry 0 with unknown bid0 can never be
+      // proven to move, and the forced re-anchor every N intervals was a pure
+      // same-price cancel/replace (production 2026-12-08: strategies 809/811-814
+      // re-placed identical orders and pushed a notification each). Once a fresh
+      // bid0 push arrives, the precise guard path above takes over. The streak
+      // stamp is only re-armed so the "first skip" log stays rate-limited.
+      if (!this.isCapPinnedSkipWindowOpen()) this._capPinnedSkipSince = Date.now();
       // bid0 unknown/stale and entry 0 resting at the cap. maxEntryPrice is set
       // once from parameters and never mutated for a strategy instance, so entry
       // 0 at the cap implies bid0 >= cap: a rebuild yields min(bid0 - gap, cap)
