@@ -2037,8 +2037,21 @@ export class BinanceExchange extends BaseExchange {
     this.wsManager.on(
       'resubscribe_needed',
       (marketType: BinanceMarketType, type: string, symbol: string) => {
-        // Auto-resubscribe after reconnection
-        this.subscribe(type, symbol).catch((err) => {
+        // Auto-resubscribe after reconnection. The orderbook MUST be re-subscribed
+        // with its original depth: without it buildStreamName falls back to the
+        // full-depth `@depth` DIFF stream, whose bids[0] is merely the first
+        // CHANGED level (e.g. 1287 while the market is 1430), not the best bid.
+        // Strategies read bids[0]/asks[0] as bid0/ask0, so a reconnect silently
+        // corrupted bid0 and the ladder reset guard then skipped every reset
+        // (strategy 815, 2026-12-09).
+        let depth: number | undefined;
+        if (type === 'orderbook') {
+          const normalized = this.normalizeSymbol(symbol).toLowerCase();
+          depth = this.orderbookDepthMap.get(
+            `${normalized}_${this.wsManager.getMarketType(symbol)}`,
+          );
+        }
+        this.subscribe(type, symbol, depth).catch((err) => {
           this.emit('ws_error', err);
         });
       },
