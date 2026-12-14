@@ -287,18 +287,6 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
   private static readonly RECOVERED_NET_POS_TTL_MS = 5 * 60 * 1000; // 5 min
 
   /**
-   * Best ask (ask0) from the most recent orderbook update (REST init or
-   * real-time WebSocket subscription).
-   * Used to floor TP sell price at max(ask0, expectedTpPrice) to ensure
-   * TP orders are never priced below the current market ask — preserving
-   * profit margin while guaranteeing immediate fill when ask already
-   * exceeds the profit target.
-   * Updated in processInitialData (REST) and analyze() (WS push).
-   * 0 = unknown (initial state or no orderbook available).
-   */
-  private _currentAsk0: Decimal = new Decimal(0);
-
-  /**
    * Best bid (bid0) from the most recent orderbook update (REST init or
    * real-time WebSocket subscription).
    * Used by recoverStuckReinitialization() so a locally rebuilt ladder still
@@ -1099,7 +1087,6 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
     // same-price fallback), so it clears here too.
     this._reinitEntry0Floor = null;
     this._resetApprovedRefPrice = null;
-    this._currentAsk0 = new Decimal(0);
 
     // Cap previousCycleOrderIds to prevent unbounded growth over long-running
     // strategies. Keep the most recent 200 entries (sufficient to cover all
@@ -1373,36 +1360,23 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
    * - 'absolute': TP price = VWAP + tpAbsoluteProfit / inventoryQty
    * - 'percent':  TP price = VWAP * (1 + tpPercent/100)
    *
-   * If _currentAsk0 > 0, the TP price is floored at max(ask0, tpPrice) to
-   * ensure the TP order is never priced below the current market ask.
-   * This preserves the profit margin (never sells below VWAP+target) while
-   * guaranteeing immediate fill when ask0 already exceeds tpPrice (auto-take
-   * profit at market). When tpPrice > ask0, the TP sits as a maker order at
-   * the profit price and fills when market rises to meet it.
+   * 🆕 2026-12-14 (production 814): the old max(ask0, tpPrice) floor was
+   * REMOVED. The ask0 came from orderbook pushes that can go stale for hours
+   * (814: a ~26h-old ask0 floored a 1470.10 formula price up to 1489.15 while
+   * the market was ~1454 — the TP sat far above market with no fill path).
+   * The TP now always sits at the pure formula price: a maker order that
+   * fills when the market rises to meet it, which is the intended behaviour.
    */
   private computeTpPrice(): Decimal | null {
     if (this.inventoryQty.lte(0) || this.vwap.lte(0)) return null;
 
-    let tpPrice: Decimal;
     if (this.tpType === 'absolute') {
       if (this.tpAbsoluteProfit.lte(0)) return null;
-      tpPrice = this.vwap.plus(this.tpAbsoluteProfit.div(this.inventoryQty));
-    } else {
-      if (this.tpPercent.lte(0)) return null;
-      tpPrice = this.vwap.mul(new Decimal(1).plus(this.tpPercent.div(100)));
+      return this.vwap.plus(this.tpAbsoluteProfit.div(this.inventoryQty));
     }
 
-    // Floor TP price at max(ask0, tpPrice) to never sell below market ask.
-    // If ask0 is known and tpPrice < ask0, use ask0 instead — this captures
-    // a better-than-target price as an immediate taker fill (auto-take-profit).
-    if (this._currentAsk0.gt(0) && tpPrice.lt(this._currentAsk0)) {
-      this._logger.debug(
-        `[computeTpPrice] Flooring TP at max(ask0=${this._currentAsk0.toString()}, tpPrice=${tpPrice.toString()}) → ${this._currentAsk0.toString()}`,
-      );
-      return this._currentAsk0;
-    }
-
-    return tpPrice;
+    if (this.tpPercent.lte(0)) return null;
+    return this.vwap.mul(new Decimal(1).plus(this.tpPercent.div(100)));
   }
 
   // ──────────────────────────────────────────────────────────────────────────
@@ -3665,12 +3639,6 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
             `[processInitialData] Reinit: orderbook fetched but bid0 is empty/invalid. Keeping stale reference: ${this.referencePrice.toString()}`,
           );
         }
-        // Capture ask0 for TP price capping. Declared before the branch tree:
-        // shouldFallbackToApprovedRef needs it as the passive-order evidence
-        // for the approved-reference fallback.
-        if (freshAsk0 && freshAsk0.gt(0)) {
-          this._currentAsk0 = freshAsk0;
-        }
       } else {
         this._logger.warn(
           `[processInitialData] Reinit: no orderBook in initialData. Keeping stale reference: ${this.referencePrice.toString()}`,
@@ -3749,13 +3717,7 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
       }
     }
 
-    // Capture ask0 from REST orderbook for TP price flooring (max(ask0, tpPrice)).
-    // This runs regardless of basePrice — even basePrice>0 strategies need ask0.
     if (initialData.orderBook) {
-      const ask0 = initialData.orderBook.asks?.[0]?.[0];
-      if (ask0 && ask0.gt(0)) {
-        this._currentAsk0 = ask0;
-      }
       const restBid0 = initialData.orderBook.bids?.[0]?.[0];
       if (restBid0 && restBid0.gt(0)) {
         this._currentBid0 = restBid0;
@@ -3889,7 +3851,8 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
               `TP-implied pricing adopted (APPROXIMATE): vwap=${this.vwap.toString()}, ` +
                 `inventoryQty=${this.inventoryQty.toString()} recovered from resting TP ` +
                 `${tpOrder.clientOrderId} @ ${tpOrder.price?.toString()}. ` +
-                `If this TP was floored at the market ask when placed, the recovered vwap errs high; ` +
+                `A pre-deploy legacy TP (once floored at a stale market ask) or a ` +
+                `manually re-priced TP makes the recovered vwap err high; ` +
                 `fill evidence (venue/DB) overrides it when available.`,
               'warning',
             );
@@ -5871,10 +5834,6 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
       const sameExchange =
         !dataUpdate.exchangeName || dataUpdate.exchangeName === this._exchangeName;
       if (sameSymbol && sameExchange) {
-        const ask0 = dataUpdate.orderbook.asks?.[0]?.[0];
-        if (ask0 && ask0.gt(0)) {
-          this._currentAsk0 = ask0;
-        }
         const bid0 = dataUpdate.orderbook.bids?.[0]?.[0];
         if (bid0 && bid0.gt(0)) {
           this._currentBid0 = bid0;
@@ -6231,7 +6190,6 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
     this._recoveredCarryInCost = new Decimal(0);
     this._recoveryPricingLocked = false;
     this._recoveredSoldThisCycle = new Decimal(0);
-    this._currentAsk0 = new Decimal(0);
     this._currentBid0 = new Decimal(0);
     this._currentBid0Time = 0;
     // Re-arm the cap-fallback skip streak: this ladder state is gone (reset /
@@ -6273,7 +6231,6 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
       lastResetTime:
         this._lastResetTime > 0 ? new Date(this._lastResetTime).toISOString() : null,
       recoveredNetPos: this._recoveredNetPos.toString(),
-      currentAsk0: this._currentAsk0.toString(),
       currentBid0: this._currentBid0.toString(),
       needsReinit: this._needsReinit,
       needsReinitTime:
@@ -6299,8 +6256,10 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
     return {
       method: 'websocket' as const,
       exchange: this._context.exchange,
-      // Subscribe to orderbook for real-time ask0 — used to floor TP price
-      // at max(ask0, expectedTpPrice) so the TP never sells below market.
+      // Subscribe to orderbook for real-time bid0 — used by the reset guard
+      // (staleness evidence) and reinit anchoring. The TP price itself is a
+      // pure VWAP formula and does not read the book (ask0 floor removed
+      // after production strategy 814 priced a TP off a stale ask).
       orderbook: { enabled: true, depth: 5 },
     };
   }
@@ -6309,8 +6268,9 @@ export class LadderEntrySingleTPStrategy extends BaseStrategy<LadderEntrySingleT
    * Initial data config: fetch open orders + orderbook (REST, for basePrice=0).
    */
   public override getInitialDataConfig() {
-    // Always fetch orderbook — even for basePrice>0 strategies — to seed
-    // _currentAsk0 for TP price flooring (max(ask0, tpPrice)).
+    // Orderbook is fetched for bid0 (recovery reference price, basePrice=0
+    // anchoring and reinit). The TP price is a pure VWAP formula — it does
+    // not read the book.
     return {
       fetchPositions: true,
       fetchOpenOrders: true,
