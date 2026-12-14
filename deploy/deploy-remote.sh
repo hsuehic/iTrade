@@ -133,8 +133,46 @@ download_from_github() {
 
 echo "▶ Setting up directories..."
 sudo -n mkdir -p /opt/itrade "$APP_DIR" 2>/dev/null || mkdir -p /opt/itrade "$APP_DIR"
-sudo -n chown -R "$(whoami):$(whoami)" /opt/itrade/ 2>/dev/null || true
-sudo -n chmod 755 /opt/itrade/ /opt/itrade/app/ 2>/dev/null || true
+# Scoped replacement for the old blanket `chown -R "$(whoami)" /opt/itrade`
+# (2026-12-14 incident root cause: on SHS the deploy user is root, so the
+# blanket chown re-owned EVERYTHING root:root on every deploy, breaking two
+# bind-mount paths the containers (uid 1001 appuser) depend on:
+#   1. firebase-service-account.json (600) — console reads it for FCM order
+#      pushes -> EACCES -> ALL pushes silently skipped.
+#   2. uploads/ — web writes avatars there -> Permission denied.
+# On GCE this never fired only by luck: deploy user xiaoweihsueh has
+# uid 1001 == appuser.)
+# The deploy only WRITES inside $APP_DIR (compose download), so grant the
+# deploy user just the two dirs, non-recursive — this also fixes the case
+# where the `sudo -n mkdir -p` above created them root-owned (fresh GCE
+# box). On SHS the deploy user is root: no-op.
+sudo -n chown "$(id -u):$(id -g)" /opt/itrade "$APP_DIR" 2>/dev/null || true
+# 1001:65533 must match the image's appuser uid / nodejs gid
+# (Dockerfile.deps: adduser --uid 1001 appuser). Failures below are
+# tolerated (like the old blanket chown) but WARN loudly — silent
+# permission drift is how the FCM push outage went unnoticed for days.
+if [ -f /opt/itrade/firebase-service-account.json ]; then
+  sudo -n chown 1001:65533 /opt/itrade/firebase-service-account.json 2>/dev/null \
+    || chown 1001:65533 /opt/itrade/firebase-service-account.json 2>/dev/null || true
+  sudo -n chmod 600 /opt/itrade/firebase-service-account.json 2>/dev/null \
+    || chmod 600 /opt/itrade/firebase-service-account.json 2>/dev/null || true
+  perm=$(stat -c '%u:%g:%a' /opt/itrade/firebase-service-account.json 2>/dev/null || echo missing)
+  [ "$perm" = "1001:65533:600" ] \
+    || echo "⚠️  WARN: firebase-service-account.json is ${perm:-missing}, expected 1001:65533:600 — console FCM pushes may fail (EACCES)" >&2
+fi
+if [ -d /opt/itrade/uploads ]; then
+  # -R: prior bad deploys left root-owned files inside (avatars written by
+  # root during outage windows); uploads/ is pure app data owned by the
+  # container user, so recursive re-own is safe.
+  sudo -n chown -hR 1001:65533 /opt/itrade/uploads 2>/dev/null \
+    || chown -hR 1001:65533 /opt/itrade/uploads 2>/dev/null || true
+  sudo -n chmod 755 /opt/itrade/uploads 2>/dev/null \
+    || chmod 755 /opt/itrade/uploads 2>/dev/null || true
+  perm=$(stat -c '%u:%g:%a' /opt/itrade/uploads 2>/dev/null || echo missing)
+  [ "$perm" = "1001:65533:755" ] \
+    || echo "⚠️  WARN: uploads is ${perm:-missing}, expected 1001:65533:755 — web avatar uploads may fail (EACCES)" >&2
+fi
+sudo -n chmod 755 /opt/itrade/ "$APP_DIR" 2>/dev/null || true
 
 echo "▶ Downloading deployment files..."
 cd "$APP_DIR"
