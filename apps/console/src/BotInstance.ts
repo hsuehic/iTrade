@@ -351,19 +351,12 @@ export class BotInstance {
    * waiting for its periodic timer. Called by BotManager when it receives
    * a pg_notify from web that hints at a strategy change.
    *
-   * StrategyManager.syncStrategiesWithDatabase is the existing idempotent
-   * sync loop — we reach into it via structural typing so we don't have
-   * to widen its public surface just for this call.
+   * StrategyManager.syncStrategiesWithDatabase is public and serialized
+   * (enqueueExclusive) — concurrent notify refreshes and the periodic timer
+   * queue behind each other instead of interleaving.
    */
   public async syncStrategiesNow(): Promise<void> {
-    const sync = (
-      this.strategyManager as unknown as {
-        syncStrategiesWithDatabase?: () => Promise<void>;
-      }
-    ).syncStrategiesWithDatabase;
-    if (typeof sync === 'function') {
-      await sync.call(this.strategyManager);
-    }
+    await this.strategyManager.syncStrategiesWithDatabase();
   }
 
   private async connectExchangeForAccount(account: AccountInfoEntity): Promise<boolean> {

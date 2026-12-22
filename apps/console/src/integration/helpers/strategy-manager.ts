@@ -41,6 +41,14 @@ export class StrategyManager {
   private reportInterval: NodeJS.Timeout | null = null;
   private performanceSyncInterval: NodeJS.Timeout | null = null;
   private eventBus: EventBus;
+  // Serializes sync/add/remove so concurrent triggers (pg_notify refresh vs
+  // the periodic timer) can never interleave. Root cause of the 2026-12-22
+  // ZAMA incident (strategy 829): two syncs raced on a rapid stop/pause
+  // sequence — one sync's slow addStrategy (REST initial-data load) resolved
+  // AFTER the other sync had already removed the strategy, re-adding a
+  // stopped strategy to the engine. The zombie then re-placed cancelled TP
+  // orders for ~12 minutes until the next periodic sync cleaned it up.
+  private syncLock: Promise<void> = Promise.resolve();
   // Profit alert config is read when the strategy starts (editing requires stop/start).
   private profitAlerts = new Map<
     number,
@@ -135,6 +143,40 @@ export class StrategyManager {
     return new Set(this.strategies.keys());
   }
 
+  /**
+   * Run an exclusive task (sync / add / remove) serialized behind the
+   * previous one. Every public re-entry into the sync machinery MUST go
+   * through this — the pg_notify-driven refresh and the periodic timer fire
+   * on independent schedules and their DB reads + engine add/removes must
+   * never interleave.
+   *
+   * The task is raced against a generous timeout so a hung DB call or a
+   * wedged engine operation can never block the chain forever — the next
+   * queued sync still runs. The task itself keeps going in the background
+   * (its own error handling logs it); we just stop WAITING on it.
+   */
+  private enqueueExclusive(task: () => Promise<void>): Promise<void> {
+    const EXCLUSIVE_TASK_TIMEOUT_MS = 120_000;
+    const raceTimeout = () =>
+      new Promise<void>((resolve) => setTimeout(resolve, EXCLUSIVE_TASK_TIMEOUT_MS)).then(
+        () => {
+          throw new Error(
+            `Exclusive strategy task timed out after ${EXCLUSIVE_TASK_TIMEOUT_MS}ms — continuing the sync chain`,
+          );
+        },
+      );
+    // syncLock is always fulfilled (rejections are swallowed below), so a
+    // single onFulfilled handler is enough here.
+    const run = this.syncLock.then(() => Promise.race([task(), raceTimeout()]));
+    // Keep the chain alive even if the task rejects (its own error handling
+    // already logs); a rejected tail would poison every later sync.
+    this.syncLock = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
   async stop(): Promise<void> {
     if (this.syncInterval) {
       clearInterval(this.syncInterval);
@@ -193,12 +235,21 @@ export class StrategyManager {
   }
 
   /**
+   * Public re-entry for BotManager.refreshBots (pg_notify wake-ups). Serializes
+   * behind any in-flight sync so a notify-driven refresh can never interleave
+   * with the periodic sync or a slow addStrategy in flight.
+   */
+  public syncStrategiesWithDatabase(): Promise<void> {
+    return this.enqueueExclusive(() => this.syncStrategiesWithDatabaseInternal());
+  }
+
+  /**
    * Sync strategies between database and TradeEngine
    * This method runs periodically to ensure TradeEngine matches database state:
    * - Adds strategies that are ACTIVE in DB but not in TradeEngine
    * - Removes strategies that are no longer ACTIVE (status changed to STOPPED/PAUSED/ERROR) or deleted
    */
-  private async syncStrategiesWithDatabase(): Promise<void> {
+  private async syncStrategiesWithDatabaseInternal(): Promise<void> {
     try {
       this.logger.debug(`🔄 [SYNC] ━━━━━━━━━━━━ Starting Strategy Sync ━━━━━━━━━━━━`);
 
@@ -375,6 +426,62 @@ export class StrategyManager {
       this.logger.debug(
         `✅ [ADD_STRATEGY] Successfully added to TradingEngine: ${engineName}`,
       );
+
+      // 🆕 Post-add status re-verification (belt and suspenders for the
+      // stop-during-slow-add race): engine.addStrategy can take seconds
+      // (REST initial-data load + WS subscriptions). If the strategy was
+      // stopped/paused in the DB while we were adding, remove it again
+      // immediately instead of letting a stopped strategy trade.
+      let freshStrategy: StrategyEntity | null;
+      try {
+        freshStrategy = await this.dataManager.getStrategy(strategyId);
+      } catch (e) {
+        // DB read failed — do NOT leave a strategy we cannot verify live in
+        // the engine untracked (that would recreate the zombie). Remove it;
+        // if the strategy is genuinely active the next sync re-adds it.
+        this.logger.error(
+          `⚠️ [ADD_STRATEGY] Post-add verification read failed for ${dbStrategy.name} (ID: ${strategyId}) — removing to stay fail-closed`,
+          e as Error,
+        );
+        try {
+          await this.engine.removeStrategy(engineName);
+        } catch (rmErr) {
+          // Engine remove failed — fall back to tracking it locally so the
+          // periodic sync's Step 2 keeps trying to remove it. Without this,
+          // an untracked engine entry would never be cleaned up (zombie).
+          this.logger.error(
+            `⚠️ [ADD_STRATEGY] Emergency remove failed for ${engineName} — tracking locally for sync cleanup`,
+            rmErr as Error,
+          );
+          this.strategies.set(strategyId, {
+            name: engineName,
+            instance: strategy,
+          });
+        }
+        return;
+      }
+      if (!freshStrategy || freshStrategy.status !== StrategyStatus.ACTIVE) {
+        this.logger.warn(
+          `⚠️ [ADD_STRATEGY] Strategy ${dbStrategy.name} (ID: ${strategyId}) ` +
+            `is no longer ACTIVE (status: ${freshStrategy?.status ?? 'deleted'}) ` +
+            `after add — removing it again to avoid a stopped strategy trading`,
+        );
+        try {
+          await this.engine.removeStrategy(engineName);
+        } catch (rmErr) {
+          // Same fallback as above: engine entry may already be gone; if not,
+          // track it so Step 2 of the next sync retries the removal.
+          this.logger.error(
+            `⚠️ [ADD_STRATEGY] Remove-after-recheck failed for ${engineName} — tracking locally for sync cleanup`,
+            rmErr as Error,
+          );
+          this.strategies.set(strategyId, {
+            name: engineName,
+            instance: strategy,
+          });
+        }
+        return;
+      }
 
       // Track locally
       this.strategies.set(strategyId, {

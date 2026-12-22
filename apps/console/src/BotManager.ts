@@ -15,6 +15,16 @@ export class BotManager {
   private readonly refreshIntervalMs: number;
   private pgListenRelease: (() => void) | null = null;
   private notifyDebounceTimer: NodeJS.Timeout | null = null;
+  // Prevents overlapping refreshBots runs (pg_notify debounce vs the periodic
+  // timer firing at the same moment). Two concurrent runs would race on the
+  // `if (!this.bots.has(userId))` check and create a duplicate BotInstance
+  // (zombie bot) whose engine nobody stops.
+  private refreshRunning = false;
+  // Trailing-edge flag: a notify arriving while a refresh is already in flight
+  // must not be lost — run one more refresh when the current one finishes, so
+  // state changes that landed mid-refresh converge immediately instead of
+  // waiting for the next periodic tick (up to BOT_REFRESH_INTERVAL_MS).
+  private refreshPending = false;
 
   constructor(
     private readonly dataManager: TypeOrmDataManager,
@@ -194,6 +204,25 @@ export class BotManager {
   }
 
   private async refreshBots(): Promise<void> {
+    if (this.refreshRunning) {
+      // A refresh is already in flight — remember it and run one more pass
+      // when the current one finishes, so notify-triggered changes that
+      // landed mid-refresh are applied without waiting for the next tick.
+      this.refreshPending = true;
+      return;
+    }
+    this.refreshRunning = true;
+    try {
+      do {
+        this.refreshPending = false;
+        await this.refreshBotsInternal();
+      } while (this.refreshPending);
+    } finally {
+      this.refreshRunning = false;
+    }
+  }
+
+  private async refreshBotsInternal(): Promise<void> {
     try {
       const accountRepo = this.dataManager.dataSource.getRepository(AccountInfoEntity);
       const accounts = await accountRepo.find({
@@ -269,7 +298,13 @@ export class BotManager {
         try {
           await bot.syncExchanges(userAccounts);
         } catch {
-          return;
+          // One bot's exchange sync failing must not abort the remaining
+          // bots' strategy syncs (previously `return` here silently skipped
+          // every later bot — including their strategy removals, which is
+          // one way a stopped strategy could stay live in the engine).
+          this.logger.warn(
+            `syncExchanges failed for user ${userId} — continuing with other bots`,
+          );
         }
 
         // Also push strategy changes immediately (NOTIFY also covers strategy
