@@ -20,12 +20,15 @@
 #   SCHEMA_CHANGED     — 'true' runs the schema-migrator before
 #                        recreating app containers (default: true).
 #   SKIP_CONSOLE       — 'true' leaves the console container stopped
-#                        after the deploy (web/schema-migrator/adminer
-#                        still update). Used on the self-hosted server
-#                        while the duelling-console risk is unresolved
-#                        (GCE and SHS share the same exchange API keys;
-#                        two live consoles place duplicate real orders).
-#                        Default: unset/false — GCE behavior unchanged.
+#                        (and removed) after the deploy
+#                        (web/schema-migrator/adminer still update).
+#                        Used for maintenance windows on the
+#                        self-hosted server. Default: unset/false —
+#                        the console is recreated and started (SHS
+#                        is the only live console since the 2026-12-02
+#                        cutover; the old duelling-console risk with
+#                        GCE is retired — GCE's console stays
+#                        stopped).
 #
 # SSL/proxy is handled externally by nginx-proxy-manager.
 # This script only manages: db, schema-migrator, console, web.

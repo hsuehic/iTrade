@@ -19,16 +19,17 @@
 # Then SSH to the self-hosted server and run deploy/deploy-remote.sh
 # (pre-pull → selective recreate; DB stays running).
 #
-# ⚠️  DUELLING-CONSOLE SAFEGUARD (2026-11-27 incident):
+# ⚠️  DUELLING-CONSOLE SAFEGUARD (2026-11-27 incident, retired default):
 # GCE and SHS run the SAME database image (restored copy) with the
 # SAME exchange API keys. Two running consoles = both trade the
 # same exchange accounts (8 duplicate real orders placed in
-# loops within 60 seconds). The SHS console has therefore been
-# deliberately stopped, and this workflow defaults to
-# start_console=false — the deploy updates web/schema-migrator/
-# adminer only and leaves console stopped. Only set
-# start_console=true after the SHS strategies/keys have been
-# neutralized.
+# loops within 60 seconds). Since the 2026-12-02 cutover the SHS
+# console is the ONLY live console (GCE's is stopped), so the
+# deploy DEFAULTS to start_console=true — the console is recreated
+# on every deploy. Set start_console=false only for maintenance
+# windows where the console must stay down; SKIP_CONSOLE then
+# stops AND removes it (an EXIT-trap guard enforces this on every
+# exit path).
 #
 # Required GitHub Secrets (injected as environment variables):
 #   SHS_HOST  → server IP or hostname
@@ -52,9 +53,9 @@ on:
         default: ''
         type: string
       start_console:
-        description: 'Start the console container on SHS (leave OFF unless duelling-console risk is cleared)'
+        description: 'Start the console container on SHS (default ON — SHS is the only live console; set false only for maintenance windows)'
         required: false
-        default: false
+        default: true
         type: boolean
 
 concurrency:
@@ -165,8 +166,9 @@ jobs:
           echo "git_ref=${GIT_REF}" >> "$GITHUB_OUTPUT"
           echo "Deploy image tag: ${IMAGE_TAG}"
 
-      # start_console=false (default) → SKIP_CONSOLE=true passed to
-      # deploy-remote.sh; the automatic safeguard.
+      # start_console=true (default since the 2026-12-02 cutover — SHS is
+      # the only live console) → SKIP_CONSOLE=false. Explicit
+      # start_console=false (maintenance window) → SKIP_CONSOLE=true.
       - name: Resolve console start flag
         id: console_flag
         env:
