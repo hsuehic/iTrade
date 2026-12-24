@@ -50,6 +50,15 @@ export interface IAccountDataManager {
     startTime: Date,
     endTime: Date,
   ): Promise<AccountSnapshotData[]>;
+  /**
+   * Zero-guard warm-start hook: the last known GOOD totalBalance for the
+   * exchange (e.g. from the account_info aggregate), or null when unknown.
+   * Used by AccountPollingService after a process restart to rehydrate the
+   * in-memory glitch baseline so the first post-restart poll cannot persist
+   * a fake $0 point. Distinct from getLatestAccountSnapshot (archived
+   * snapshot rows — disabled in TypeOrmDataManager to save storage).
+   */
+  getLatestAccountBaseline?(exchange: string): Promise<AccountSnapshotData | null>;
   saveTransfers?(
     transfers: import('../types').Transfer[],
     userId: string,
@@ -71,8 +80,41 @@ export class AccountPollingService extends EventEmitter {
   private exchanges: Map<string, IExchange> = new Map();
   private pollingTimer: NodeJS.Timeout | null = null;
   private isRunning = false;
+  /**
+   * Sweep serialization. setInterval does NOT await the previous tick, so a
+   * slow poll (retry backoff on outage) could overlap with the next tick and
+   * two saveSnapshot calls could interleave on the same exchange — racing
+   * the zero-guard's check-then-act on lastPersistedSnapshot. Both the timer
+   * path (pollAll: skip when busy) and the manual path (pollNow: queue
+   * behind the running sweep) funnel through sweepChain, so snapshots are
+   * strictly serialized per service instance.
+   */
+  private sweepActive = false;
+  private sweepChain: Promise<unknown> = Promise.resolve();
+  /**
+   * In-flight zero-guard baseline rehydration per exchange. Sweeps await
+   * these before touching saveSnapshot so the FIRST poll after a restart
+   * can never race the warm-start (a glitch $0 poll landing before the
+   * baseline resolves would otherwise be persisted and poison the map).
+   */
+  private rehydrationPromises = new Map<string, Promise<void>>();
   private logger?: ILogger;
   private dataManager?: IAccountDataManager;
+  /**
+   * Last persisted snapshot per exchange, plus a count of consecutive
+   * zero-glitch refusals. Used by saveSnapshot's zero-guard:
+   * a poll that reports an EMPTY balance list with totalBalance <= 0 while
+   * the previous persisted snapshot was non-zero is treated as a network/
+   * venue glitch and refused persistence — until it repeats
+   * MAX_ZERO_CONFIRMATIONS times in a row, after which it is accepted as a
+   * real state change (genuine drain-to-zero on a connector that filters
+   * zero-asset rows, or an account emptied off-platform). At a 1-minute poll
+   * interval the confirmation window is ~5 minutes.
+   */
+  private static readonly MAX_ZERO_CONFIRMATIONS = 5;
+
+  private lastPersistedSnapshot = new Map<string, AccountSnapshotData>();
+  private consecutiveZeroRefusals = new Map<string, number>();
 
   constructor(config: Partial<AccountPollingConfig> = {}, logger?: ILogger) {
     super();
@@ -112,6 +154,10 @@ export class AccountPollingService extends EventEmitter {
       this.config.exchanges.push(key);
     }
 
+    // Rehydrate the zero-guard baseline for this exchange (no-op once the
+    // in-memory map already has an entry — restart warm-start only).
+    this.rehydrateZeroGuardBaseline(name);
+
     this.logger?.info('Exchange registered and added to polling list', {
       exchange: name,
       metadata,
@@ -124,6 +170,71 @@ export class AccountPollingService extends EventEmitter {
   setDataManager(dataManager: IAccountDataManager): void {
     this.dataManager = dataManager;
     this.logger?.info('DataManager set for AccountPollingService');
+    // Exchanges may already be registered (BotInstance wires the manager
+    // after registering). Kick the warm-start for them too — the
+    // rehydration is per-exchange memoized, so this is idempotent.
+    for (const exchangeName of this.exchanges.keys()) {
+      this.rehydrateZeroGuardBaseline(exchangeName);
+    }
+  }
+
+  /**
+   * Warm-start the zero-guard baseline after a process restart.
+   *
+   * The zero-guard compares against the last PERSISTED snapshot, but that
+   * state is in-memory only. Without a warm start, the very first poll
+   * after a deploy/restart has no baseline: a network glitch on that first
+   * poll (on a connector that still degrades silently) would persist a
+   * fake $0 point — exactly the bug the guard exists to prevent.
+   *
+   * The authoritative pre-restart state lives in the same place the guard
+   * protects: the account_info aggregate (totalBalance), which
+   * updateCurrentAccountState keeps at the last GOOD value. The optional
+   * getLatestAccountSnapshot data-manager hook is deliberately NOT used:
+   * snapshot archiving is disabled in TypeOrmDataManager (storage saving),
+   * so it returns stale/null rows.
+   *
+   * Concurrency contract: sweeps await the returned per-exchange promise
+   * (rehydrationPromises) BEFORE saveSnapshot, so the first post-restart
+   * poll can never race the baseline lookup and persist a glitch $0 while
+   * the baseline is still resolving.
+   */
+  private rehydrateZeroGuardBaseline(exchangeName: string): Promise<void> {
+    const key = exchangeName.toLowerCase();
+    const inFlight = this.rehydrationPromises.get(key);
+    if (inFlight) return inFlight;
+
+    const warmStart = this.dataManager?.getLatestAccountBaseline;
+    if (!warmStart || this.lastPersistedSnapshot.has(key)) {
+      return Promise.resolve();
+    }
+
+    const promise = (async () => {
+      try {
+        const baseline = await warmStart.call(this.dataManager, exchangeName);
+        if (baseline && baseline.totalBalance.gt(new Decimal(0))) {
+          // A healthy poll may have landed first during the await; only set
+          // when still missing so a fresh value is never clobbered.
+          if (!this.lastPersistedSnapshot.has(key)) {
+            this.lastPersistedSnapshot.set(key, baseline);
+          }
+        }
+      } catch (error) {
+        // Non-fatal: guard degrades to cold-start behavior on failure.
+        this.logger?.warn('Zero-guard baseline rehydration failed', {
+          exchange: exchangeName,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      } finally {
+        // Keep the settled promise memoized: rehydration runs once per
+        // exchange per process (restart warm-start only), and sweep() must
+        // keep awaiting the SAME promise so ordering is preserved even if
+        // the DB query settled long ago.
+      }
+    })();
+
+    this.rehydrationPromises.set(key, promise);
+    return promise;
   }
 
   /**
@@ -169,10 +280,54 @@ export class AccountPollingService extends EventEmitter {
   }
 
   /**
-   * 轮询所有交易所
+   * 轮询所有交易所（timer 路径）
+   *
+   * When a sweep is already in flight (timer or manual), the tick is
+   * SKIPPED — checked EAGERLY, before chaining, so a stalled exchange never
+   * piles up queued sweeps on every tick. Mutual exclusion comes from
+   * chaining every actual run onto sweepChain, so a run can never
+   * interleave with another run's saveSnapshot.
    */
-  private async pollAll(): Promise<void> {
+  private pollAll(): Promise<unknown> {
+    // Eager skip: checked at tick time, NOT inside the chained run (a
+    // chained check would only fire after the running sweep settles and
+    // always see sweepActive=false — queuing instead of skipping).
+    if (this.sweepActive) {
+      this.logger?.debug('Skipping poll: previous sweep still in flight');
+      return Promise.resolve();
+    }
+    const run = this.sweepChain.then(async (): Promise<void> => {
+      this.sweepActive = true;
+      try {
+        await this.sweep().catch((error) => {
+          // Timer ticks must never crash the interval; pollExchange already
+          // handles per-exchange retries, this is a sweep-level backstop.
+          this.logger?.error('Sweep failed', error as Error);
+        });
+      } finally {
+        this.sweepActive = false;
+      }
+    });
+    this.sweepChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  /**
+   * One pass over all exchanges. Every public trigger (timer pollAll,
+   * manual pollNow) funnels through sweepChain, so saveSnapshot's
+   * zero-guard check-then-act never interleaves with another save for the
+   * same exchange.
+   */
+  private async sweep(): Promise<PollingResult[]> {
     this.logger?.debug('Polling all exchanges');
+
+    // Awaits the (memoized) warm-start promises so the first post-restart
+    // poll can never persist a glitch $0 while the baseline is resolving.
+    // Failures are already swallowed inside rehydrateZeroGuardBaseline.
+    await Promise.all(Array.from(this.rehydrationPromises.values()));
 
     const results: PollingResult[] = [];
 
@@ -213,6 +368,7 @@ export class AccountPollingService extends EventEmitter {
     }
 
     this.emit('pollingComplete', results);
+    return results;
   }
 
   /**
@@ -337,6 +493,70 @@ export class AccountPollingService extends EventEmitter {
       return;
     }
 
+    // ── Zero-guard: refuse glitch snapshots ─────────────────────────────────
+    // A poll that reports totalBalance <= 0 with NO asset balances while the
+    // previous persisted snapshot for this exchange was non-zero is a
+    // network glitch / partial API failure, not real account state. A user
+    // genuinely draining their account shows per-asset balances going to
+    // zero together with the total (and typically a transfer record), so
+    // we require BOTH an empty balance list AND total <= 0 AND a non-zero
+    // previous snapshot to call it a glitch.
+    //
+    // Consecutive-refusal cap: a genuine full withdrawal on a connector
+    // that filters zero-asset rows out of its response would otherwise be
+    // suppressed forever (the last persisted snapshot stays non-zero). After
+    // MAX_ZERO_CONFIRMATIONS consecutive refusals the zero state is accepted
+    // as real and persisted, so the chart converges to the true balance
+    // instead of freezing at a stale value.
+    //
+    // Consequences of refusing: no snapshotSaved event → no balance_history
+    // row, account_info aggregate fields keep their last good values; the
+    // chart shows a gap for this tick instead of a fake plunge to $0.
+    const exchangeKey = exchange.toLowerCase();
+    const last = this.lastPersistedSnapshot.get(exchangeKey);
+    const isZeroTotal = (totalEquity ?? new Decimal(0)).lte(new Decimal(0));
+    if (
+      balances.length === 0 &&
+      isZeroTotal &&
+      last &&
+      last.totalBalance.gt(new Decimal(0))
+    ) {
+      const refusals = (this.consecutiveZeroRefusals.get(exchangeKey) ?? 0) + 1;
+      this.consecutiveZeroRefusals.set(exchangeKey, refusals);
+
+      if (refusals < AccountPollingService.MAX_ZERO_CONFIRMATIONS) {
+        this.logger?.warn(
+          'Refusing to persist zero-balance snapshot (suspected network glitch)',
+          {
+            exchange,
+            previousTotal: last.totalBalance.toString(),
+            consecutiveRefusals: refusals,
+          },
+        );
+        this.emit('snapshotSuppressed', {
+          exchange,
+          reason: 'zero_balance_after_nonzero',
+          previousTotal: last.totalBalance.toString(),
+          consecutiveRefusals: refusals,
+        });
+        return;
+      }
+
+      this.logger?.warn(
+        'Zero-balance snapshot confirmed as real state after repeated polls — persisting',
+        {
+          exchange,
+          previousTotal: last.totalBalance.toString(),
+          consecutiveRefusals: refusals,
+        },
+      );
+      // Fall through: accept the zero state as genuine.
+    } else {
+      // Any non-glitch snapshot (healthy poll or first poll of a new
+      // exchange) resets the consecutive-refusal counter.
+      this.consecutiveZeroRefusals.delete(exchangeKey);
+    }
+
     try {
       // 计算统计数据
       const totalBalance =
@@ -395,6 +615,7 @@ export class AccountPollingService extends EventEmitter {
       // 保存到数据库
       if (this.dataManager.saveAccountSnapshot) {
         await this.dataManager.saveAccountSnapshot(snapshot);
+        this.lastPersistedSnapshot.set(exchangeKey, snapshot);
 
         this.logger?.debug('Account snapshot saved', {
           exchange,
@@ -422,48 +643,25 @@ export class AccountPollingService extends EventEmitter {
 
   /**
    * 手动触发一次轮询
+   *
+   * Queues behind any in-flight sweep via sweepChain (instead of skipping
+   * like the timer path): a manual trigger is a user-facing "refresh now"
+   * and should eventually run, but must never interleave saveSnapshot with
+   * another sweep — the zero-guard check-then-act is not reentrant.
    */
   async pollNow(): Promise<PollingResult[]> {
     this.logger?.info('Manual polling triggered');
 
-    const results: PollingResult[] = [];
-
-    for (const exchangeName of this.config.exchanges) {
-      const exchange = this.exchanges.get(exchangeName.toLowerCase());
-
-      if (!exchange) {
-        this.logger?.warn('Exchange not registered', {
-          exchange: exchangeName,
-        });
-        continue;
-      }
-
-      if (!exchange.isConnected) {
-        this.logger?.warn('Exchange not connected', { exchange: exchangeName });
-        continue;
-      }
-
-      const result = await this.pollExchange(exchangeName, exchange);
-      results.push(result);
-
-      if (
-        result.success &&
-        this.config.enablePersistence &&
-        result.balances &&
-        result.positions
-      ) {
-        const metadata = this.exchangeMetadata.get(exchangeName.toLowerCase());
-        await this.saveSnapshot(
-          exchangeName,
-          result.balances,
-          result.positions,
-          result.totalEquity,
-          metadata?.accountInfoId,
-        );
-      }
-    }
-
-    return results;
+    const run = this.sweepChain.then(() => {
+      this.sweepActive = true;
+      return this.sweep().finally(() => {
+        this.sweepActive = false;
+      });
+    });
+    // Keep the chain alive regardless of sweep failures; a rejected sweep
+    // must not poison every later manual trigger.
+    this.sweepChain = run.catch(() => undefined);
+    return run;
   }
 
   /**

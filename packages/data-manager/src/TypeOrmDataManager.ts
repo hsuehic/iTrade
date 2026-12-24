@@ -1649,6 +1649,35 @@ export class TypeOrmDataManager implements IDataManager {
     return await this.accountSnapshotRepository.getLatest(exchange);
   }
 
+  /**
+   * Zero-guard warm-start: last known GOOD totalBalance for the exchange,
+   * from the account_info aggregate that updateCurrentAccountState keeps at
+   * the last good value (a suppressed/glitch snapshot never touches it).
+   * Used by AccountPollingService on restart to rehydrate its in-memory
+   * glitch baseline. Returns null when no row exists.
+   */
+  async getLatestAccountBaseline(exchange: string): Promise<AccountSnapshotData | null> {
+    this.ensureInitialized();
+    const accountInfo = await this.accountInfoRepository.findOne({
+      where: { exchange },
+      order: { updateTime: 'DESC' },
+    });
+    if (!accountInfo) return null;
+    return {
+      exchange: accountInfo.exchange,
+      accountInfoId: accountInfo.id,
+      timestamp: accountInfo.updateTime ?? new Date(),
+      totalBalance: accountInfo.totalBalance ?? new Decimal(0),
+      availableBalance: accountInfo.availableBalance ?? new Decimal(0),
+      lockedBalance: accountInfo.lockedBalance ?? new Decimal(0),
+      totalPositionValue: accountInfo.totalPositionValue ?? new Decimal(0),
+      unrealizedPnl: accountInfo.unrealizedPnl ?? new Decimal(0),
+      positionCount: accountInfo.positionCount ?? 0,
+      balances: [],
+      positions: [],
+    };
+  }
+
   async getAccountSnapshotHistory(
     exchange: string,
     startTime: Date,

@@ -1116,11 +1116,28 @@ export class BinanceExchange extends BaseExchange {
 
     // Fetch Spot, Futures, and BTC/USDT price in parallel
     // BTC/USDT price is used to convert spot totalNetAssetOfBtc → USDT equity
+    //
+    // Network-failure semantics (aligned with OKX getAccountInfo): allSettled
+    // lets us degrade gracefully when ONE leg fails, but when BOTH ACCOUNT
+    // legs (spot + futures) fail we throw — otherwise this method silently
+    // returns empty balances and totalEquity=0, which
+    // AccountPollingService.saveSnapshot persists as a bogus $0
+    // balance-history point (dashboard "plunge to zero" spikes). The BTC
+    // ticker leg must NOT be part of the throw condition: it is a public
+    // endpoint that stays healthy when the API key is revoked/expired (401
+    // on the signed account endpoints only), and a transient outage can
+    // hit the account endpoints alone.
     const [spotRes, futuresRes, btcPriceRes] = await Promise.allSettled([
       this.httpClient.get('/api/v3/account', { params: spotParams }),
       this.futuresClient.get('/fapi/v2/account', { params: futuresParams }),
       this.httpClient.get('/api/v3/ticker/price', { params: { symbol: 'BTCUSDT' } }),
     ]);
+
+    if (spotRes.status === 'rejected' && futuresRes.status === 'rejected') {
+      throw new Error(
+        'Binance getAccountInfo: account requests failed (spot and futures) — likely a network outage or an API-key/permission problem; refusing to return an empty account (would be persisted as a $0 balance point)',
+      );
+    }
 
     let balances: Balance[] = [];
     let canTrade = false;
