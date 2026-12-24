@@ -1,8 +1,15 @@
-# =============================================================
+# ==============================================================
 # iTrade — GitHub Actions CD: Deploy to self-hosted server (SHS)
-# =============================================================
+# ==============================================================
 #
-# Trigger: manual dispatch only (Actions → Run workflow).
+# Trigger:
+#   1. AUTOMATIC — every successful "Build Images" run on main
+#      (workflow_run) deploys immediately: push → build → deploy.
+#      Deploys exactly the SHA that Build Images just built
+#      (workflow_run.head_sha), start_console defaults ON.
+#   2. MANUAL — workflow_dispatch (Actions → Run workflow) for
+#      rollbacks (explicit SHA) or maintenance windows
+#      (start_console=false).
 #
 # Does not build images. Deploys the GHCR images pushed by the
 # "Build Images" workflow (which runs automatically on push to
@@ -19,17 +26,17 @@
 # Then SSH to the self-hosted server and run deploy/deploy-remote.sh
 # (pre-pull → selective recreate; DB stays running).
 #
-# ⚠️  DUELLING-CONSOLE SAFEGUARD (2026-11-27 incident, retired default):
+# ⚠️  DUELLING-CONSOLE SAFEGUARD (2026-11-27 incident, context):
 # GCE and SHS run the SAME database image (restored copy) with the
 # SAME exchange API keys. Two running consoles = both trade the
 # same exchange accounts (8 duplicate real orders placed in
 # loops within 60 seconds). Since the 2026-12-02 cutover the SHS
-# console is the ONLY live console (GCE's is stopped), so the
-# deploy DEFAULTS to start_console=true — the console is recreated
-# on every deploy. Set start_console=false only for maintenance
-# windows where the console must stay down; SKIP_CONSOLE then
-# stops AND removes it (an EXIT-trap guard enforces this on every
-# exit path).
+# console is the ONLY live console (GCE's stays stopped — do NOT
+# deploy/restart it), so BOTH trigger paths default to
+# start_console=true — the console is recreated on every deploy.
+# Use the MANUAL path with start_console=false only for a
+# maintenance window; SKIP_CONSOLE then stops AND removes it
+# (an EXIT-trap guard enforces this on every exit path).
 #
 # Required GitHub Secrets (injected as environment variables):
 #   SHS_HOST  → server IP or hostname
@@ -45,6 +52,15 @@
 name: Deploy to self hosted Server
 
 on:
+  # AUTO-DEPLOY (2026-12-24): every successful "Build Images" run on main
+  # triggers this deploy immediately — push → build → deploy is fully
+  # automatic. The dispatched event carries no inputs, so the job's
+  # input defaults apply: image_tag='' (resolve to the build's own SHA via
+  # github.event.workflow_run.head_sha) and start_console=true.
+  workflow_run:
+    workflows: ['Build Images']
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       image_tag:
@@ -67,7 +83,10 @@ env:
   REGISTRY: ghcr.io
 
 jobs:
+  # Trigger context: 'workflow_run' (auto-deploy after Build Images) or
+  # 'workflow_dispatch' (manual). Guard the auto path to success only.
   deploy:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     name: 🚀 Deploy to self hosted Server
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -85,11 +104,30 @@ jobs:
       - name: Resolve image tag
         id: resolve
         env:
+          # workflow_dispatch: explicit input; workflow_run: empty → resolve
+          # from the triggering Build Images run itself (its head_sha IS the
+          # build that just finished — no API listing race with a newer push).
           IMAGE_TAG_INPUT: ${{ github.event.inputs.image_tag }}
+          WORKFLOW_RUN_SHA: ${{ github.event.workflow_run.head_sha }}
           GITHUB_SHA_REF: ${{ github.sha }}
           GITHUB_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+
+          # Auto-deploy path: triggered BY a successful Build Images run.
+          # Deploy exactly what that run built — deterministic, no
+          # latest-run lookup (a push landing between build and this
+          # trigger would otherwise deploy a DIFFERENT SHA's images that
+          # were built by a later run... which may not exist yet).
+          if [ "${{ github.event_name }}" = "workflow_run" ]; then
+            IMAGE_TAG="${WORKFLOW_RUN_SHA}"
+            GIT_REF="${WORKFLOW_RUN_SHA}"
+            echo "▶ Auto-deploy after Build Images run → ${IMAGE_TAG:0:12}"
+            echo "image_tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+            echo "git_ref=${GIT_REF}" >> "$GITHUB_OUTPUT"
+            echo "Deploy image tag: ${IMAGE_TAG}"
+            exit 0
+          fi
 
           IMAGE_TAG=""
           GIT_REF=""
@@ -172,8 +210,17 @@ jobs:
       - name: Resolve console start flag
         id: console_flag
         env:
+          # workflow_run carries no inputs → empty → default true below;
+          # workflow_dispatch carries the user's explicit choice.
           START_CONSOLE_INPUT: ${{ github.event.inputs.start_console }}
         run: |
+          if [ -z "${START_CONSOLE_INPUT}" ]; then
+            # Auto-deploy (or manual no-arg): SHS is the only live console —
+            # start it. No-arg manual dispatch must never silently take
+            # trading down (hit 2026-12-24: the pre-cutover default stopped
+            # AND removed the console for ~2h).
+            START_CONSOLE_INPUT="true"
+          fi
           if [ "${START_CONSOLE_INPUT}" = "true" ]; then
             SKIP_CONSOLE="false"
           else
