@@ -15,6 +15,7 @@ import {
   OrderSide,
   OrderBook,
   StrategyCancelOrderResult,
+  EventBus,
 } from '@itrade/core';
 import Decimal from 'decimal.js';
 import { StrategyRegistryConfig } from '../type';
@@ -205,6 +206,8 @@ export class SpreadGridStrategy extends BaseStrategy<SpreadGridParameters> {
   private processedQuantityMap: Map<string, Decimal> = new Map();
   private tpRefreshTracker: Map<string, { qty: Decimal; time: number }> = new Map();
   private lastOrderBookPrice: Decimal | null = null;
+  /** Rate-limit stamps for logVisibleAlert kinds (see logVisibleAlert). */
+  private _lastVisibleAlertAt = new Map<string, number>();
 
   constructor(config: StrategyConfig<SpreadGridParameters>) {
     super({ ...config, logger: silentLogger });
@@ -537,6 +540,101 @@ export class SpreadGridStrategy extends BaseStrategy<SpreadGridParameters> {
       this.positionSize = new Decimal(0);
     }
 
+    // Restart reconciliation (production 2026-12-24, strategy 837):
+    //
+    // A console restart/deploy creates a NEW strategy instance while the
+    // venue keeps trading. A fill that happened inside the restart window is
+    // invisible to BOTH inputs above: the DB row lags its WS push (the old
+    // instance is gone, the push arrives seconds later), so the SQL net
+    // position is stale, and openOrders no longer shows the order (it
+    // filled). The strategy then re-places the tier that in reality already
+    // traded, and the position overshoots its min/maxSize hard cap.
+    //
+    // The venue's "all orders" history (orderHistory) DOES show that fill
+    // immediately. Reconcile: for this strategy's own orders, compare the
+    // venue-reported executed quantity against what the DB snapshot
+    // (strategyOrderHistory) has persisted, and credit only the difference
+    // into positionSize.
+    const dbPersisted = new Map<string, Order>();
+    for (const order of initialData.strategyOrderHistory ?? []) {
+      if (order.clientOrderId) dbPersisted.set(order.clientOrderId, order);
+    }
+
+    let reconciledRefFromFill = false;
+    if (initialData.orderHistory?.length) {
+      let reconciledQty = new Decimal(0);
+      const reconciledFills: Order[] = [];
+
+      for (const venueOrder of initialData.orderHistory) {
+        if (venueOrder.symbol !== this._context.symbol) continue;
+        if (!venueOrder.clientOrderId) continue;
+        if (!this.isStrategyOrderId(venueOrder.clientOrderId)) continue;
+
+        const executed = venueOrder.executedQuantity;
+        if (!executed || executed.lte(0)) continue;
+
+        const dbRow = dbPersisted.get(venueOrder.clientOrderId);
+        const dbExecuted = dbRow?.executedQuantity ?? new Decimal(0);
+        // The DB row is re-written by each WS push, and the venue copy is
+        // the authoritative terminal state. If the DB has already caught up
+        // (same executed quantity), the fill is inside strategyNetPosition —
+        // skip the position credit. Only credit what the DB has NOT persisted.
+        const missing = executed.sub(dbExecuted);
+
+        // Always adopt the fill book-keeping for any owned row with executed
+        // qty — even when missing <= 0 — so a WS push that arrives after the
+        // DB snapshot (persist-before-dispatch interleaving) cannot re-credit
+        // a quantity the SQL position already contains (review finding 2).
+        this.orders.set(venueOrder.clientOrderId, venueOrder);
+        this.ensureRecoveredMetadata(venueOrder);
+        this.pendingClientOrderIds.add(venueOrder.clientOrderId);
+        this.processedQuantityMap.set(venueOrder.clientOrderId, executed);
+        if (venueOrder.status === OrderStatus.FILLED) {
+          this.processedFillIds.add(venueOrder.clientOrderId);
+        }
+
+        if (missing.lte(0)) continue;
+
+        // Late-WS-replay book-keeping (mirrors the live push path):
+        // - FILLED is terminal: processedFillIds blocks any replay.
+        // - PARTIALLY_FILLED: processedQuantityMap above records the
+        //   already-processed quantity, so the next WS push only credits
+        //   the increment beyond it.
+        if (venueOrder.side === OrderSide.BUY) {
+          this.positionSize = this.positionSize.add(missing);
+        } else {
+          this.positionSize = this.positionSize.sub(missing);
+        }
+        reconciledQty = reconciledQty.plus(missing);
+        reconciledFills.push(venueOrder);
+      }
+
+      if (reconciledFills.length > 0) {
+        // The freshest reconciled fill anchors the grid better than the
+        // inferred reference from surviving open orders (which misses the
+        // just-filled tier entirely).
+        const freshest = reconciledFills.reduce((a, b) =>
+          (b.updateTime || b.timestamp || new Date(0)).getTime() >
+          (a.updateTime || a.timestamp || new Date(0)).getTime()
+            ? b
+            : a,
+        );
+        const fillPrice = freshest.averagePrice || freshest.price;
+        if (fillPrice && fillPrice.gt(0)) {
+          this.referencePrice = fillPrice;
+          reconciledRefFromFill = true;
+        }
+        this.logVisibleAlert(
+          `spreadgrid_restart_reconciliation:${this.getStrategyId()}`,
+          `[SpreadGridStrategy] strategyId=${this.getStrategyId()} symbol=${this._symbol}: restart ` +
+            `reconciliation credited ${reconciledQty.toString()} missing fill quantity from venue ` +
+            `order history across ${reconciledFills.length} order(s) (DB lagged behind WS pushes ` +
+            `during the restart window). positionSize=${this.positionSize.toString()}, ` +
+            `referencePrice=${this.referencePrice.toString()}.`,
+        );
+      }
+    }
+
     let ownedOrders: Order[] = [];
     if (initialData.openOrders) {
       ownedOrders = initialData.openOrders.filter((order) => {
@@ -572,10 +670,18 @@ export class SpreadGridStrategy extends BaseStrategy<SpreadGridParameters> {
         if (!hasSqlNetPosition && executed.gt(0)) {
           // Fallback mode (no SQL net position): bootstrap fills-only position from
           // executed quantities visible on open orders (typically PARTIALLY_FILLED).
-          if (order.side === OrderSide.BUY) {
-            this.positionSize = this.positionSize.add(executed);
-          } else {
-            this.positionSize = this.positionSize.sub(executed);
+          // Compose with the reconciliation book-keeping above: quantity the
+          // venue-history reconciliation already credited must not be added again.
+          const alreadyCredited = order.clientOrderId
+            ? (this.processedQuantityMap.get(order.clientOrderId) ?? new Decimal(0))
+            : new Decimal(0);
+          const toCredit = executed.sub(alreadyCredited);
+          if (toCredit.gt(0)) {
+            if (order.side === OrderSide.BUY) {
+              this.positionSize = this.positionSize.add(toCredit);
+            } else {
+              this.positionSize = this.positionSize.sub(toCredit);
+            }
           }
         }
 
@@ -619,12 +725,12 @@ export class SpreadGridStrategy extends BaseStrategy<SpreadGridParameters> {
     }
 
     const inferredRef = this.inferReferencePriceFromOpenOrders(ownedOrders);
-    if (inferredRef) {
+    if (inferredRef && !reconciledRefFromFill) {
       this.referencePrice = inferredRef;
       this._logger.info(
         `[SpreadGrid] Inferred referencePrice from ${ownedOrders.length} open orders: ${this.referencePrice.toString()}`,
       );
-    } else if (this.openLowerOrder?.price) {
+    } else if (!reconciledRefFromFill && this.openLowerOrder?.price) {
       this.referencePrice = this.openLowerOrder.price
         .div(100 - this.stepPercent)
         .mul(100);
@@ -950,6 +1056,35 @@ export class SpreadGridStrategy extends BaseStrategy<SpreadGridParameters> {
     return !!match && String(match[2]) === String(strategyId);
   }
 
+  /**
+   * Visible (container-log + EventBus) alert, rate-limited per kind. The
+   * strategy's own `_logger` is silent in production, and a restart
+   * reconciliation that CHANGES the position must be visible to the operator
+   * (mirrors LadderEntrySingleTPStrategy.logVisibleAlert).
+   */
+  private logVisibleAlert(kind: string, message: string): void {
+    const now = Date.now();
+    const last = this._lastVisibleAlertAt.get(kind) ?? 0;
+    if (now - last < 60_000) return;
+    this._lastVisibleAlertAt.set(kind, now);
+    console.error(`🔴 [SpreadGridStrategy] ${message}`);
+    try {
+      EventBus.getInstance().emitStrategyAlert({
+        strategyId: this.getStrategyId(),
+        strategyName: this.strategyType,
+        symbol: this._symbol,
+        kind,
+        severity: 'warning',
+        message,
+        timestamp: new Date(),
+      });
+    } catch (err) {
+      // A misbehaving co-listener on the shared bus must never break the
+      // strategy's processInitialData path — the alert was already logged.
+      this._logger.warn(`emitStrategyAlert failed (kind=${kind}): ${err}`);
+    }
+  }
+
   protected async onCleanup(): Promise<void> {
     this.orders.clear();
     this.orderMetadataMap.clear();
@@ -1024,6 +1159,27 @@ export class SpreadGridStrategy extends BaseStrategy<SpreadGridParameters> {
       fetchBalance: true,
       fetchOrderBook: { enabled: true, depth: 5 },
       fetchStrategyNetPosition: true,
+      // Venue "all orders" history (Binance /fapi/v1/allOrders, OKX
+      // orders-history): the only source that can see a fill that happened
+      // while THIS process was down/restarting. openOrders only carries
+      // NEW / PARTIALLY_FILLED rows, and the DB row of a recent fill lags
+      // its WS push (production 2026-12-24, strategy 837: the old instance's
+      // SELL filled during the console restart window, the new instance's
+      // SQL net position was 60k short, and it re-placed the SELL tier).
+      // Consumed by the restart reconciliation in processInitialData.
+      fetchOrderHistory: {
+        enabled: true,
+        // Wide enough to cover the restart window plus concurrent
+        // strategies/manual orders on the same symbol (500 rows of recent
+        // history; the filter below keeps only this strategy's orders).
+        limit: 500,
+      },
+      // Full DB order history for this strategy+symbol — the reconciliation
+      // needs to know WHICH venue fills are already persisted (and therefore
+      // already inside strategyNetPosition) so it only counts the missing
+      // ones. Without it, a persisted-but-not-yet-WS-pushed fill would be
+      // counted twice.
+      fetchStrategyOrderHistory: true,
     };
   }
 }

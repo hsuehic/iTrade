@@ -408,4 +408,144 @@ describe('SpreadGridStrategy', () => {
     expect(signals.some((s) => s.action === 'buy')).toBe(true);
     expect(strategy.getStrategyState().canAddShort).toBe(false);
   });
+
+  // Production regression 2026-12-24 (strategy 837): a deploy restarted the
+  // console while a SELL tier was resting on the venue. The fill happened
+  // inside the restart window: the old instance was gone, the WS push landed
+  // seconds later, so the new instance's SQL net position was stale (short
+  // 60k) and openOrders no longer contained the filled order. The new
+  // instance re-placed the SELL tier that had already traded and the
+  // position overshot its minSize hard cap.
+  it('credits venue-history fills missing from the DB snapshot on restart (no duplicate SELL tier)', async () => {
+    // Old instance's already-persisted SELL fill (2 tiers sold): this is what
+    // the stale SQL net position reflects.
+    const dbSellFilled = createOrder({
+      clientOrderId: 'E1D1D1798090000000',
+      side: OrderSide.SELL,
+      price: 2050,
+      quantity: 3,
+      status: OrderStatus.FILLED,
+      executedQuantity: 3,
+      strategyId: 1,
+    });
+
+    // The fill that happened INSIDE the restart window: the venue's
+    // allOrders shows it FILLED, but the DB snapshot does not contain the
+    // row yet (WS push pending). This is the missing 60k the old code missed.
+    const venueOnlySellFilled = createOrder({
+      clientOrderId: 'E1D2D1798110000000',
+      side: OrderSide.SELL,
+      price: 2058,
+      quantity: 3,
+      status: OrderStatus.FILLED,
+      executedQuantity: 3,
+      strategyId: 1,
+    });
+
+    // The surviving open BUY order (the tier below the grid).
+    const openBuy = createOrder({
+      clientOrderId: 'E1D3D1798110001000',
+      side: OrderSide.BUY,
+      price: 2031.7,
+      quantity: 3,
+      status: OrderStatus.NEW,
+      strategyId: 1,
+    });
+
+    await strategy.processInitialData({
+      symbol: 'ETH/USDC:USDC',
+      exchange: 'binance',
+      timestamp: new Date(),
+      // Stale SQL net position: only counts the persisted fill (-3).
+      strategyNetPosition: new Decimal(-3),
+      // DB snapshot: contains the persisted fill, NOT the in-window one.
+      strategyOrderHistory: [dbSellFilled],
+      // Venue all-orders history: contains BOTH fills.
+      orderHistory: [dbSellFilled, venueOnlySellFilled],
+      openOrders: [openBuy],
+      orderBook: createOrderBook({ bid: 2050, ask: 2051 }),
+    });
+
+    const state = strategy.getStrategyState();
+    // The in-window fill is credited: -3 (SQL) - 3 (missing venue fill) = -6.
+    expect(state.tradedSize.toString()).toBe('-6');
+    // Reference price re-anchored to the reconciled fill's price (2058), not
+    // reverse-engineered from the surviving BUY order alone.
+    expect(state.referencePrice.toString()).toBe('2058');
+
+    // With minSize=-9 and positionSize=-6, one more SELL (3) would hit -9:
+    // capacity check allows the first SELL, but NOT a second one. The old
+    // code (positionSize=-3) would have placed SELL tiers repeatedly.
+    const initSignals = normalizeAnalyzeResult(
+      await strategy.processInitialData({
+        symbol: 'ETH/USDC:USDC',
+        exchange: 'binance',
+        timestamp: new Date(),
+        strategyNetPosition: new Decimal(-3),
+        strategyOrderHistory: [dbSellFilled],
+        orderHistory: [dbSellFilled, venueOnlySellFilled],
+        openOrders: [openBuy],
+        orderBook: createOrderBook({ bid: 2050, ask: 2051 }),
+      }),
+    );
+    const sellEntries = initSignals.filter(
+      (signal): signal is StrategyOrderResult => signal.action === 'sell',
+    );
+    // One SELL tier at most (openUpperOrder was rebuilt around the
+    // reconciled fill; a second would breach minSize).
+    expect(sellEntries.length).toBeLessThanOrEqual(1);
+    expect(strategy.getStrategyState().canAddShort).toBe(false);
+
+    // A late WS replay of the in-window fill must NOT double-count: the
+    // reconciliation blacklisted the clientOrderId via processedFillIds.
+    const replay = await strategy.analyze({
+      orders: [
+        createOrder({
+          clientOrderId: venueOnlySellFilled.clientOrderId!,
+          side: OrderSide.SELL,
+          price: 2058,
+          quantity: 3,
+          status: OrderStatus.FILLED,
+          executedQuantity: 3,
+          strategyId: 1,
+        }),
+      ],
+    });
+    const replaySignals = normalizeAnalyzeResult(replay).filter(
+      (signal): signal is StrategyOrderResult =>
+        signal.action === 'buy' || signal.action === 'sell',
+    );
+    // Still -6: no second credit from the replayed fill.
+    expect(strategy.getStrategyState().tradedSize.toString()).toBe('-6');
+    // And the replay did not rebuild the ladder as if a new fill arrived.
+    expect(replaySignals.length).toBe(0);
+  });
+
+  it('does not double-count a fill the DB already persisted', async () => {
+    const persistedSell = createOrder({
+      clientOrderId: 'E1D5D1798110002000',
+      side: OrderSide.SELL,
+      price: 2058,
+      quantity: 3,
+      status: OrderStatus.FILLED,
+      executedQuantity: 3,
+      strategyId: 1,
+    });
+
+    await strategy.processInitialData({
+      symbol: 'ETH/USDC:USDC',
+      exchange: 'binance',
+      timestamp: new Date(),
+      strategyNetPosition: new Decimal(-3),
+      strategyOrderHistory: [persistedSell],
+      // The venue history shows the same fill with the SAME executed
+      // quantity — already inside strategyNetPosition. No reconciliation
+      // credit may happen.
+      orderHistory: [persistedSell],
+      openOrders: [],
+      orderBook: createOrderBook({ bid: 2050, ask: 2051 }),
+    });
+
+    expect(strategy.getStrategyState().tradedSize.toString()).toBe('-3');
+  });
 });
